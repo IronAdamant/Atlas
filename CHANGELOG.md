@@ -1,0 +1,23 @@
+# Changelog
+
+## 0.1.0 (2026-12-14)
+
+Initial clean-room, zero-dependency, pure-`std` Rust release (`rust-version = "1.83"`, `#![forbid(unsafe_code)]`, `Cargo.lock == 1` package, `GRAPH_SCHEMA_VERSION = 1`, embedded `Velum` core stamp `4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae`).
+
+### Core Engine, Extraction & Surfaces
+- **CSR Graph, Cache & Persistence:** Deterministic `u32` CSR multigraph (`b"ATLS"` + CRC32C binary & canonical JSON), checkout-portable `$atlas-root$` extraction cache, fail-closed shrink guards (`>40%` node / `>50%` edge drop refusal + dated backups), and cross-repo `~/.atlas/global-graph.bin` (`same_type_as`, `cross_repo_calls`).
+- **Multi-Modal Extraction:** Pure-`std` SCIP binary protobuf & JSON decoder; 12 Tier-1 code lexers + Vue/Svelte/Astro `<script>` + 5-language `dispatches_to`; fixed/free-format COBOL/DB2/CICS; Markdown (root-confined `velum`-redacted `get_section`), SQL, Terraform/HCL, MCP configs, manifests, GitHub Actions; zip-bomb-capped `.docx`/`.xlsx`/`.pdf` via `velum::deflate`; read-only Layer-0 `stele`/`wikifier` & `.stele-context`/`.libellus`/`mnema` overlay adapter; optional 9-backend semantic LLM pass with `<untrusted_source>` fencing and SSRF-pinned `curl -K -`.
+- **Analytics, Dedup & Queries:** Deterministic Leiden/Louvain clustering (64-bit XOR topology hashing, max-Jaccard ID stability, `.sig` labels), parallel CSR Brandes betweenness centrality, God Nodes, Surprising Connections, 5-family round-robin Suggested Questions, 3-tier deduplication with all 6 fail-closed guards, token-budgeted hub-blocked `query_subgraph`, 256-path weakest-hop `shortest_path`, `cross_impact`, offline local Git `diff_impact` + God-Node growth audit, and `prs` subsystem conflict matrix.
+- **Exports, Freshness & MCP:** 11 export formats (`report`, `html`, automatic `>5,000`-node zero-CDN `gfy1`, `callflow`, `tree`, `wiki`, `obsidian`, `canvas`, `graphml`, `svg`, `cypher` + `push_neo4j`/`push_falkordb` dry-run), `<1ms` HEAD-move `check_staleness`, 4 deterministic detached Git hooks (zero `PreToolUse`), opt-in debounced `watch`, `atlas` CLI (20 subcommands), and `atlas-mcp` (15 non-overlapping tools, 6 resources, `ATLAS_MEM_HARNESS_MODE=1` zero-overlap guard, 8-project LRU cache, `<stored-data>` fencing, optional loopback-guarded `--http`).
+
+### Pre-Release Adversarial Hardening Fixes
+- **`src/dedup.rs` (transitive Union-Find cross-language/file guard bypass):** Tracked component members inside `UnionFind` and enforced full cross-component pair closure (`check_component_merge_guards`) before every union so bridging two distinct-language or distinct-file homonyms via an unknown/empty-file node is refused fail-closed.
+- **`src/dedup.rs` (acronym-CamelCase antonym blindness):** Updated `split_ident_tokens` to split `prev_upper && is_upper && next_is_lower` boundaries (`IOEncoderService`/`IODecoderService`, `HTTPRequestHandler`/`HTTPResponseHandler`) so Guard 6 (`antonym_polarity`) catches acronym-prefixed antonym pairs.
+- **`src/extract_cobol.rs` & `src/detect.rs` (real enterprise COBOL/DB2/CICS idioms):** Added multi-line (`PROGRAM-ID.\n COTRTLIC.`) and quoted (`Program-ID. "joinsql".`) `PROGRAM-ID` extraction, `WORKING-STORAGE VALUE` literal resolution for `EXEC CICS` `PROGRAM`/`MAP` arguments, DB2 DCLGEN `.dcl` copybook + `EXEC SQL DECLARE` support, `WITH` CTE exclusion in `parse_exec_sql`, inline `PARA. EXIT.` labels, and fixed-format column-7 `*>` comment guarding in `is_free_format`.
+- **`src/resolve.rs` (silent drop of real non-UTF-8 source files):** Switched source reading to `read_text_lossy` so real Latin-1 source files (for example in `db2-samples`) are extracted cleanly instead of silently dropped.
+- **`src/export_formats.rs` (invalid XML 1.0 entity in SVG):** Replaced HTML entity `&middot;` in `export_svg` with XML 1.0 numeric entity `&#183;` so `graph.svg` parses cleanly under strict XML/SVG parsers.
+- **`src/export_html.rs` (Mermaid unassigned subgraph `C0` collision):** Emitted distinct `subgraph C_UNASSIGNED[` for unassigned nodes (`cid = -1`) in `export_callflow_html` instead of colliding with community `C0`.
+- **`src/extract_code.rs` & `src/detect.rs` (Bash UTF-8 mojibake & monorepo `max_files` early-stop):** Fixed `expand_shell_vars` to iterate Unicode `chars()` instead of casting raw bytes, and added deterministic early-stop at `max_files` in `detect::walk_dir` for bounded monorepo scans.
+
+### Verification
+- `132/132` tests passing (`114` unit + `8` `adversarial_samples` + `6` `integration` + `1` `velum_copy` SHA-256 stamp + `3` `zero_deps`), `0` clippy warnings, `Cargo.lock == 1` package.

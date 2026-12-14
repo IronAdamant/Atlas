@@ -1,0 +1,26 @@
+# Atlas: zero-dependency std-only Rust multi-modal & cross-repo knowledge graph engine.
+# `publish` stays false until the crate name is checked on crates.io.
+[package]
+name = "atlas"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+license = "MIT"
+publish = false
+description = "Zero-dependency std-only Rust multi-modal and cross-repo knowledge graph compiler with SCIP, Leiden/Louvain clustering, CSR Brandes betweenness, 3-tier dedup, shrink guards, and 10+ visual/graph exports."
+readme = "README.md"
+repository = "https://github.com/IronAdamant/Atlas"
+autobins = false
+default-run = "atlas"
+
+[dependencies]
+
+[dev-dependencies]
+
+[[bin]]
+name = "atlas"
+path = "src/main.rs"
+
+[[bin]]
+name = "atlas-mcp"
+path = "src/bin/atlas_mcp.rs"

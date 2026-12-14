@@ -1,0 +1,1347 @@
+//! Pure-std Model Context Protocol (MCP) server for Atlas (`atlas-mcp`).
+//!
+//! Exposes strictly **15 non-overlapping architectural tools** and **6 resources** via
+//! `crate::velum::mcp::McpHandler`, enforcing the Mem-Harness zero-overlap guard
+//! (`ATLAS_MEM_HARNESS_MODE=1` default-on), an 8-project LRU graph cache with linked-worktree
+//! root resolution, and automatic `<stored-data>` fencing on all read outputs.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use crate::analytics::{find_surprising_connections, generate_questions};
+use crate::cli::run_export_format;
+use crate::detect::resolve_root_repo;
+use crate::export_report::render_graph_report;
+use crate::extract_structured::get_section;
+use crate::global::{default_global_graph_paths, global_query, load_global_graph};
+use crate::hooks::{
+    check_staleness, load_existing_graph, ATLAS_BIN_NAME, ATLAS_JSON_NAME, DEFAULT_ATLAS_DIR,
+};
+use crate::impact::{cross_impact, diff_impact, diff_impact_for_files};
+use crate::prs::{analyze_pr_conflicts, analyze_repo_prs, PrFiles};
+use crate::query::{explain_concept, query_subgraph, shortest_path};
+use crate::types::AtlasGraph;
+use crate::velum::fence::fence_stored_data;
+use crate::velum::http::{AuthLevel, HttpRequest, HttpResponse, HttpServer, ServerConfig};
+use crate::velum::json::JsonValue;
+use crate::velum::mcp::{
+    handle_jsonrpc_line, serve_stdio, Access, ErrorClass, McpHandler, McpServerInfo, ResourceSpec,
+    ToolAnnotations, ToolResult, ToolSpec,
+};
+use crate::velum::privacy::{redact, PrivacyMode};
+
+/// Maximum number of project graphs retained in the multi-project LRU cache.
+pub const MAX_CACHED_PROJECTS: usize = 8;
+
+/// Exact 15 non-overlapping MCP tools exposed by `atlas-mcp`.
+pub const ATLAS_MCP_TOOL_NAMES: &[&str] = &[
+    "atlas_query_subgraph",
+    "atlas_shortest_path",
+    "atlas_explain_concept",
+    "atlas_communities",
+    "atlas_god_nodes",
+    "atlas_surprises",
+    "atlas_questions",
+    "atlas_hyperedges",
+    "atlas_get_section",
+    "atlas_cross_impact",
+    "atlas_diff_impact",
+    "atlas_global_query",
+    "atlas_pr_impact",
+    "atlas_export",
+    "atlas_graph_stats",
+];
+
+/// Exact 6 MCP resources exposed by `atlas-mcp`.
+pub const ATLAS_MCP_RESOURCE_URIS: &[&str] = &[
+    "atlas://report",
+    "atlas://stats",
+    "atlas://god-nodes",
+    "atlas://surprises",
+    "atlas://audit",
+    "atlas://questions",
+];
+
+/// Single-repo symbol/call/outline tools that belong strictly to `stele`/`wikifier`/`chisel`
+/// and MUST NEVER be exposed by `atlas-mcp` under Mem-Harness zero-overlap policy.
+pub const FORBIDDEN_OVERLAP_TOOLS: &[&str] = &[
+    "def",
+    "callers",
+    "callees",
+    "outline",
+    "importers",
+    "tests",
+    "import_cycles",
+    "affected",
+    "atlas_def",
+    "atlas_callers",
+    "atlas_callees",
+    "atlas_outline",
+    "atlas_importers",
+    "atlas_tests",
+    "atlas_import_cycles",
+    "atlas_affected",
+];
+
+/// Returns whether Mem-Harness zero-overlap mode is enabled (`ATLAS_MEM_HARNESS_MODE=1`, default `true`).
+pub fn is_mem_harness_mode() -> bool {
+    match std::env::var("ATLAS_MEM_HARNESS_MODE") {
+        Ok(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// Verifies that no tool in `tools` overlaps with forbidden single-repo `stele`/`wikifier`/`chisel` tools.
+pub fn validate_zero_overlap(tools: &[ToolSpec]) -> Result<(), String> {
+    for spec in tools {
+        let lower = spec.name.to_ascii_lowercase();
+        if FORBIDDEN_OVERLAP_TOOLS.contains(&lower.as_str()) {
+            return Err(format!(
+                "mem-harness zero-overlap violation: tool '{}' belongs to stele/wikifier/chisel",
+                spec.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct CachedGraphEntry {
+    root: PathBuf,
+    mtime: Option<SystemTime>,
+    preloaded: bool,
+    graph: Arc<AtlasGraph>,
+}
+
+struct LruGraphCache {
+    capacity: usize,
+    entries: VecDeque<CachedGraphEntry>,
+}
+
+impl LruGraphCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: VecDeque::with_capacity(capacity.max(1)),
+        }
+    }
+
+    fn artifact_mtime(atlas_dir: &Path) -> Option<SystemTime> {
+        let bin = atlas_dir.join(ATLAS_BIN_NAME);
+        if let Ok(m) = fs::metadata(&bin) {
+            return m.modified().ok();
+        }
+        let json = atlas_dir.join(ATLAS_JSON_NAME);
+        fs::metadata(&json).ok().and_then(|m| m.modified().ok())
+    }
+
+    fn get_or_load(&mut self, canonical_root: &Path) -> Result<Arc<AtlasGraph>, String> {
+        let atlas_dir = canonical_root.join(DEFAULT_ATLAS_DIR);
+        let cur_mtime = Self::artifact_mtime(&atlas_dir);
+
+        if let Some(pos) = self.entries.iter().position(|e| e.root == canonical_root) {
+            let valid = (self.entries[pos].mtime == cur_mtime && cur_mtime.is_some())
+                || (self.entries[pos].preloaded && cur_mtime.is_none());
+            if valid {
+                let entry = self.entries.remove(pos).unwrap();
+                let arc = Arc::clone(&entry.graph);
+                self.entries.push_back(entry);
+                return Ok(arc);
+            }
+            self.entries.remove(pos);
+        }
+
+        let loaded = load_existing_graph(&atlas_dir)?;
+        let arc = Arc::new(loaded);
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(CachedGraphEntry {
+            root: canonical_root.to_path_buf(),
+            mtime: cur_mtime,
+            preloaded: false,
+            graph: Arc::clone(&arc),
+        });
+        Ok(arc)
+    }
+
+    fn insert_preloaded(&mut self, canonical_root: PathBuf, graph: AtlasGraph) {
+        if let Some(pos) = self.entries.iter().position(|e| e.root == canonical_root) {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        let mtime = Self::artifact_mtime(&canonical_root.join(DEFAULT_ATLAS_DIR));
+        self.entries.push_back(CachedGraphEntry {
+            root: canonical_root,
+            mtime,
+            preloaded: true,
+            graph: Arc::new(graph),
+        });
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Pure-std MCP handler for Atlas.
+pub struct AtlasMcpHandler {
+    default_root: PathBuf,
+    cache: Mutex<LruGraphCache>,
+    mem_harness_mode: bool,
+}
+
+impl AtlasMcpHandler {
+    /// Creates an [`AtlasMcpHandler`] rooted at `default_root` (automatically resolving
+    /// linked git worktrees to the canonical root repository).
+    pub fn new(default_root: PathBuf) -> Self {
+        let resolved = resolve_root_repo(&default_root);
+        Self {
+            default_root: resolved,
+            cache: Mutex::new(LruGraphCache::new(MAX_CACHED_PROJECTS)),
+            mem_harness_mode: is_mem_harness_mode(),
+        }
+    }
+
+    /// Creates a handler with an in-memory preloaded graph (handy for tests and embedded use).
+    pub fn with_preloaded_graph(root: PathBuf, graph: AtlasGraph) -> Self {
+        let handler = Self::new(root.clone());
+        let resolved = resolve_root_repo(&root);
+        if let Ok(mut guard) = handler.cache.lock() {
+            guard.insert_preloaded(resolved, graph);
+        }
+        handler
+    }
+
+    /// Returns the number of currently cached projects (bounded by `MAX_CACHED_PROJECTS = 8`).
+    pub fn cached_project_count(&self) -> usize {
+        self.cache.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
+    fn resolve_project(&self, args: &JsonValue) -> PathBuf {
+        match args.get("project_dir").and_then(JsonValue::as_str) {
+            Some(p) if !p.trim().is_empty() => resolve_root_repo(Path::new(p.trim())),
+            _ => self.default_root.clone(),
+        }
+    }
+
+    fn load_graph_for_root(&self, canonical_root: &Path) -> Result<Arc<AtlasGraph>, String> {
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "internal cache lock poisoned".to_string())?;
+        cache.get_or_load(canonical_root)
+    }
+
+    fn stats_json(&self, root: &Path, graph: &AtlasGraph) -> JsonValue {
+        let bin_path = root.join(DEFAULT_ATLAS_DIR).join(ATLAS_BIN_NAME);
+        let staleness = check_staleness(root, &bin_path);
+        let god_count = graph.nodes.iter().filter(|n| n.is_god_node).count();
+        let mut by_lang: BTreeMap<String, i64> = BTreeMap::new();
+        let mut by_kind: BTreeMap<String, i64> = BTreeMap::new();
+        for n in &graph.nodes {
+            *by_lang.entry(n.language.clone()).or_insert(0) += 1;
+            *by_kind.entry(n.kind.as_str().to_string()).or_insert(0) += 1;
+        }
+        let ledger = JsonValue::Array(graph.tool_ledger.iter().map(|e| e.to_json()).collect());
+        JsonValue::object(vec![
+            ("repo_name", JsonValue::Str(graph.repo_name.clone())),
+            (
+                "root_repo",
+                JsonValue::Str(root.to_string_lossy().into_owned()),
+            ),
+            (
+                "schema_version",
+                JsonValue::Int(graph.schema_version as i64),
+            ),
+            ("node_count", JsonValue::Int(graph.node_count() as i64)),
+            ("edge_count", JsonValue::Int(graph.edge_count() as i64)),
+            (
+                "hyperedge_count",
+                JsonValue::Int(graph.hyperedges.len() as i64),
+            ),
+            (
+                "community_count",
+                JsonValue::Int(graph.communities.len() as i64),
+            ),
+            ("god_node_count", JsonValue::Int(god_count as i64)),
+            (
+                "unresolved_call_count",
+                JsonValue::Int(graph.unresolved_calls.len() as i64),
+            ),
+            ("built_at_ms", JsonValue::Int(graph.built_at_ms)),
+            (
+                "head_sha",
+                match &graph.head_sha {
+                    Some(s) => JsonValue::Str(s.clone()),
+                    None => JsonValue::Null,
+                },
+            ),
+            ("staleness", staleness.to_json()),
+            ("mem_harness_mode", JsonValue::Bool(self.mem_harness_mode)),
+            (
+                "languages",
+                JsonValue::Object(
+                    by_lang
+                        .into_iter()
+                        .map(|(k, v)| (k, JsonValue::Int(v)))
+                        .collect(),
+                ),
+            ),
+            (
+                "kinds",
+                JsonValue::Object(
+                    by_kind
+                        .into_iter()
+                        .map(|(k, v)| (k, JsonValue::Int(v)))
+                        .collect(),
+                ),
+            ),
+            ("tool_ledger", ledger),
+        ])
+    }
+
+    fn god_nodes_json(graph: &AtlasGraph, limit: usize) -> JsonValue {
+        let mut nodes: Vec<usize> = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.is_god_node)
+            .map(|(i, _)| i)
+            .collect();
+        if nodes.is_empty() {
+            nodes = (0..graph.nodes.len()).collect();
+        }
+        nodes.sort_by(|&a, &b| {
+            let na = &graph.nodes[a];
+            let nb = &graph.nodes[b];
+            nb.centrality
+                .total_cmp(&na.centrality)
+                .then_with(|| graph.degree(b as u32).cmp(&graph.degree(a as u32)))
+                .then_with(|| na.canonical_id.cmp(&nb.canonical_id))
+        });
+        let items: Vec<JsonValue> = nodes
+            .into_iter()
+            .take(limit)
+            .map(|idx| {
+                let n = &graph.nodes[idx];
+                JsonValue::object(vec![
+                    ("id", JsonValue::Int(n.id as i64)),
+                    ("canonical_id", JsonValue::Str(n.canonical_id.clone())),
+                    ("label", JsonValue::Str(n.label.clone())),
+                    ("kind", JsonValue::Str(n.kind.as_str().to_string())),
+                    ("language", JsonValue::Str(n.language.clone())),
+                    ("source_file", JsonValue::Str(n.source_file.clone())),
+                    ("source_line", JsonValue::Int(n.source_line as i64)),
+                    (
+                        "community",
+                        match n.community {
+                            Some(c) => JsonValue::Int(c as i64),
+                            None => JsonValue::Null,
+                        },
+                    ),
+                    ("degree", JsonValue::Int(graph.degree(idx as u32) as i64)),
+                    ("centrality", JsonValue::Float(n.centrality)),
+                    ("is_god_node", JsonValue::Bool(n.is_god_node)),
+                ])
+            })
+            .collect();
+        JsonValue::object(vec![
+            ("count", JsonValue::Int(items.len() as i64)),
+            ("god_nodes", JsonValue::Array(items)),
+        ])
+    }
+
+    fn surprises_json(graph: &AtlasGraph, limit: usize) -> JsonValue {
+        let list = find_surprising_connections(graph, limit);
+        let arr: Vec<JsonValue> = list
+            .into_iter()
+            .map(|s| {
+                JsonValue::object(vec![
+                    ("edge_id", JsonValue::Int(s.edge_id as i64)),
+                    ("source", JsonValue::Str(s.src_canonical)),
+                    ("relation", JsonValue::Str(s.relation)),
+                    ("target", JsonValue::Str(s.tgt_canonical)),
+                    ("score", JsonValue::Float(s.score)),
+                    ("reason", JsonValue::Str(s.reason)),
+                ])
+            })
+            .collect();
+        JsonValue::object(vec![
+            ("count", JsonValue::Int(arr.len() as i64)),
+            ("surprises", JsonValue::Array(arr)),
+        ])
+    }
+
+    fn questions_json(graph: &AtlasGraph, limit: usize) -> JsonValue {
+        let list = generate_questions(graph, limit);
+        let arr: Vec<JsonValue> = list
+            .into_iter()
+            .map(|q| {
+                JsonValue::object(vec![
+                    ("family", JsonValue::Str(q.family)),
+                    ("question", JsonValue::Str(q.question)),
+                    (
+                        "anchor_nodes",
+                        JsonValue::Array(q.anchor_nodes.into_iter().map(JsonValue::Str).collect()),
+                    ),
+                ])
+            })
+            .collect();
+        JsonValue::object(vec![
+            ("count", JsonValue::Int(arr.len() as i64)),
+            ("questions", JsonValue::Array(arr)),
+        ])
+    }
+}
+
+fn schema_obj(props: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonValue {
+    let mut entries = vec![
+        ("type", JsonValue::Str("object".to_string())),
+        ("properties", JsonValue::object(props)),
+    ];
+    if !required.is_empty() {
+        entries.push((
+            "required",
+            JsonValue::Array(
+                required
+                    .iter()
+                    .map(|r| JsonValue::Str((*r).to_string()))
+                    .collect(),
+            ),
+        ));
+    }
+    JsonValue::object(entries)
+}
+
+fn prop(ty: &str, desc: &str) -> JsonValue {
+    JsonValue::object(vec![
+        ("type", JsonValue::Str(ty.to_string())),
+        ("description", JsonValue::Str(desc.to_string())),
+    ])
+}
+
+fn read_only_ann(title: &str) -> ToolAnnotations {
+    ToolAnnotations {
+        title: title.to_string(),
+        read_only_hint: true,
+        destructive_hint: false,
+        idempotent_hint: true,
+        open_world_hint: false,
+    }
+}
+
+impl McpHandler for AtlasMcpHandler {
+    fn server_info(&self) -> McpServerInfo {
+        McpServerInfo {
+            name: "atlas-mcp".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            instructions: "Atlas architectural & cross-modal knowledge graph MCP server. \
+Provides 15 non-overlapping macro-architecture, Leiden community, centrality, cross-modal, \
+cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikifier/chisel tools)."
+                .to_string(),
+        }
+    }
+
+    fn tools(&self) -> Vec<ToolSpec> {
+        let specs = vec![
+            ToolSpec {
+                name: "atlas_query_subgraph".to_string(),
+                description: "Token-budgeted architectural subgraph query with trigram/IDF scoring, fuzzy fallback, and hub-transit blocking.".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("query", prop("string", "Search query describing concepts, subsystems, or symbols.")),
+                        ("project_dir", prop("string", "Optional repository path (linked worktrees resolve to root repo).")),
+                        ("max_nodes", prop("integer", "Maximum nodes in returned subgraph (default 24).")),
+                        ("max_chars", prop("integer", "Maximum character budget (default 12000).")),
+                        ("fuzzy", prop("boolean", "Enable gated fuzzy fallback (default true).")),
+                    ],
+                    &["query"],
+                ),
+                annotations: read_only_ann("Query Architectural Subgraph"),
+            },
+            ToolSpec {
+                name: "atlas_shortest_path".to_string(),
+                description: "256-path weakest-hop shortest architectural path between two concepts or entities.".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("source", prop("string", "Source node query or canonical ID.")),
+                        ("target", prop("string", "Target node query or canonical ID.")),
+                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("max_depth", prop("integer", "Maximum hop depth (default 6).")),
+                    ],
+                    &["source", "target"],
+                ),
+                annotations: read_only_ann("Weakest-Hop Shortest Path"),
+            },
+            ToolSpec {
+                name: "atlas_explain_concept".to_string(),
+                description: "Explains a concept, subsystem, or entity with neighborhood, community, rationale, and optional attached memories.".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("query", prop("string", "Concept label or canonical ID.")),
+                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("attached_memories", prop("array", "Optional memory snippets to attach to the explanation.")),
+                    ],
+                    &["query"],
+                ),
+                annotations: read_only_ann("Explain Architectural Concept"),
+            },
+            ToolSpec {
+                name: "atlas_communities".to_string(),
+                description: "Lists Leiden/Louvain architectural subsystems with cohesion, internal/external edges, and optional member drill-down.".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("community_id", prop("integer", "Optional community ID to inspect members.")),
+                        ("limit", prop("integer", "Maximum communities to return (default 50).")),
+                    ],
+                    &[],
+                ),
+                annotations: read_only_ann("List Leiden Communities"),
+            },
+            ToolSpec {
+                name: "atlas_god_nodes".to_string(),
+                description: "Lists high-centrality God Nodes ranked by CSR Brandes betweenness, degree, and cross-community bridging.".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("limit", prop("integer", "Maximum God Nodes to return (default 20).")),
+                    ],
+                    &[],
+                ),
+                annotations: read_only_ann("List God Nodes"),
+            },
+            ToolSpec {
+                name: "atlas_surprises".to_string(),
+                description: "Returns surprising cross-community and cross-modal architectural bridges (code <-> SQL/Terraform/COBOL/ADR).".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("limit", prop("integer", "Maximum surprising bridges (default 20).")),
+                    ],
+                    &[],
+                ),
+                annotations: read_only_ann("Surprising Connections"),
+            },
+            ToolSpec {
+                name: "atlas_questions".to_string(),
+                description: "Returns 5-family round-robin architectural audit questions (god_node_risk, cross_community_bridge, ambiguous_edge, isolated_rationale, cross_modal_dependency).".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("limit", prop("integer", "Maximum questions to return (default 15).")),
+                    ],
+                    &[],
+                ),
+                annotations: read_only_ann("Suggested Architecture Questions"),
+            },
+            ToolSpec {
+                name: "atlas_hyperedges".to_string(),
+                description: "Lists multi-entity semantic or transactional hyperedges in the graph.".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("limit", prop("integer", "Maximum hyperedges to return (default 50).")),
+                    ],
+                    &[],
+                ),
+                annotations: read_only_ann("List Hyperedges"),
+            },
+            ToolSpec {
+                name: "atlas_get_section".to_string(),
+                description: "Root-confined, privacy-redacted Markdown heading section reader (blocks path traversal and symlinks).".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("file", prop("string", "Relative path to Markdown file inside repository.")),
+                        ("heading", prop("string", "Heading text to extract.")),
+                        ("project_dir", prop("string", "Optional repository path.")),
+                    ],
+                    &["file", "heading"],
+                ),
+                annotations: read_only_ann("Get Redacted Doc Section"),
+            },
+            ToolSpec {
+                name: "atlas_cross_impact".to_string(),
+                description: "Computes cross-modal (code <-> SQL/Terraform/ADR/COBOL) and cross-repo blast radius with interface dispatch propagation.".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("targets", prop("array", "Target node canonical IDs or labels.")),
+                        ("target", prop("string", "Single target node convenience alias.")),
+                        ("max_hops", prop("integer", "Maximum traversal hops (default 3).")),
+                        ("project_dir", prop("string", "Optional repository path.")),
+                    ],
+                    &[],
+                ),
+                annotations: read_only_ann("Cross-Modal & Cross-Repo Impact"),
+            },
+            ToolSpec {
+                name: "atlas_diff_impact".to_string(),
+                description: "Local Git diff subsystem impact and God-Node growth audit (works offline on unpushed repos).".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("base_ref", prop("string", "Git base ref (default HEAD~1).")),
+                        ("head_ref", prop("string", "Git head ref (default HEAD).")),
+                        ("files", prop("array", "Optional explicit changed relative file paths.")),
+                        ("project_dir", prop("string", "Optional repository path.")),
+                    ],
+                    &[],
+                ),
+                annotations: read_only_ann("Local Git Diff Impact & God-Node Audit"),
+            },
+            ToolSpec {
+                name: "atlas_global_query".to_string(),
+                description: "Queries the cross-repo global knowledge graph across linked repositories (same_type_as, cross_repo_calls).".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("query", prop("string", "Cross-repo concept or symbol query.")),
+                        ("repo", prop("string", "Optional repository name filter.")),
+                        ("limit", prop("integer", "Maximum results (default 25).")),
+                        ("global_graph_path", prop("string", "Optional explicit global-graph.bin path.")),
+                    ],
+                    &["query"],
+                ),
+                annotations: read_only_ann("Cross-Repo Global Graph Query"),
+            },
+            ToolSpec {
+                name: "atlas_pr_impact".to_string(),
+                description: "Computes per-PR affected Leiden communities and cross-PR subsystem conflict matrix (via gh or explicit PR file sets).".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("limit", prop("integer", "Maximum open PRs to fetch (default 20).")),
+                        ("prs", prop("array", "Optional explicit PR file sets for offline analysis.")),
+                    ],
+                    &[],
+                ),
+                annotations: ToolAnnotations {
+                    title: "PR Subsystem Impact & Conflict Triage".to_string(),
+                    read_only_hint: true,
+                    destructive_hint: false,
+                    idempotent_hint: true,
+                    open_world_hint: true,
+                },
+            },
+            ToolSpec {
+                name: "atlas_export".to_string(),
+                description: "Exports graph artifacts (report, html, gfy1, callflow, tree, wiki, obsidian, canvas, graphml, svg, cypher, or all).".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("format", prop("string", "Export format: report|html|gfy1|callflow|tree|wiki|obsidian|canvas|graphml|svg|cypher|all.")),
+                        ("out_dir", prop("string", "Optional relative output directory inside the repository (default .atlas/exports).")),
+                        ("project_dir", prop("string", "Optional repository path.")),
+                    ],
+                    &["format"],
+                ),
+                annotations: ToolAnnotations {
+                    title: "Export Atlas Artifacts".to_string(),
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: true,
+                    open_world_hint: false,
+                },
+            },
+            ToolSpec {
+                name: "atlas_graph_stats".to_string(),
+                description: "Returns graph statistics, modality breakdown, HEAD-move staleness status, and external tool ledger.".to_string(),
+                input_schema: schema_obj(
+                    vec![("project_dir", prop("string", "Optional repository path."))],
+                    &[],
+                ),
+                annotations: read_only_ann("Atlas Graph Stats & Freshness"),
+            },
+        ];
+
+        debug_assert!(validate_zero_overlap(&specs).is_ok());
+        specs
+    }
+
+    fn call_tool(&self, name: &str, args: &JsonValue) -> ToolResult {
+        if self.mem_harness_mode
+            && FORBIDDEN_OVERLAP_TOOLS.contains(&name.to_ascii_lowercase().as_str())
+        {
+            return ToolResult::err(
+                ErrorClass::PolicyDenied,
+                format!(
+                    "tool '{name}' is blocked by ATLAS_MEM_HARNESS_MODE zero-overlap guard (use stele/wikifier/chisel)"
+                ),
+            );
+        }
+
+        let root = self.resolve_project(args);
+
+        match name {
+            "atlas_query_subgraph" => {
+                let Some(q) = args.get("query").and_then(JsonValue::as_str) else {
+                    return ToolResult::err(ErrorClass::InvalidParams, "missing 'query'");
+                };
+                let max_nodes = args
+                    .get("max_nodes")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(24) as usize;
+                let max_chars = args
+                    .get("max_chars")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(12_000) as usize;
+                let fuzzy = args
+                    .get("fuzzy")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true);
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => {
+                        let res = query_subgraph(&g, q, max_nodes, max_chars, fuzzy);
+                        ToolResult::ok_fenced(res.to_json(&g).to_json_pretty())
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_shortest_path" => {
+                let Some(src) = args.get("source").and_then(JsonValue::as_str) else {
+                    return ToolResult::err(ErrorClass::InvalidParams, "missing 'source'");
+                };
+                let Some(tgt) = args.get("target").and_then(JsonValue::as_str) else {
+                    return ToolResult::err(ErrorClass::InvalidParams, "missing 'target'");
+                };
+                let max_depth = args
+                    .get("max_depth")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(6) as usize;
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => match shortest_path(&g, src, tgt, max_depth) {
+                        Some(p) => ToolResult::ok_fenced(p.to_json(&g).to_json_pretty()),
+                        None => ToolResult::ok_fenced(
+                            JsonValue::object(vec![
+                                ("found", JsonValue::Bool(false)),
+                                ("source", JsonValue::Str(src.to_string())),
+                                ("target", JsonValue::Str(tgt.to_string())),
+                            ])
+                            .to_json_pretty(),
+                        ),
+                    },
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_explain_concept" => {
+                let Some(q) = args.get("query").and_then(JsonValue::as_str) else {
+                    return ToolResult::err(ErrorClass::InvalidParams, "missing 'query'");
+                };
+                let memories: Vec<String> = args
+                    .get("attached_memories")
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => {
+                        let out = explain_concept(&g, q, &memories);
+                        ToolResult::ok_fenced(out.to_json_pretty())
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_communities" => {
+                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(50) as usize;
+                let filter_id = args.get("community_id").and_then(JsonValue::as_u64);
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => {
+                        let items: Vec<JsonValue> = g
+                            .communities
+                            .iter()
+                            .filter(|c| filter_id.map(|fid| c.id as u64 == fid).unwrap_or(true))
+                            .take(limit)
+                            .map(|c| {
+                                let members: Vec<JsonValue> = if filter_id.is_some() {
+                                    c.members
+                                        .iter()
+                                        .filter_map(|&mid| g.nodes.get(mid as usize))
+                                        .map(|n| JsonValue::Str(n.canonical_id.clone()))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let mut entries = vec![
+                                    ("id", JsonValue::Int(c.id as i64)),
+                                    ("label", JsonValue::Str(c.label.clone())),
+                                    ("signature", JsonValue::Str(c.signature.clone())),
+                                    ("member_count", JsonValue::Int(c.members.len() as i64)),
+                                    ("cohesion", JsonValue::Float(c.cohesion)),
+                                    ("internal_edges", JsonValue::Int(c.internal_edges as i64)),
+                                    ("external_edges", JsonValue::Int(c.external_edges as i64)),
+                                ];
+                                if filter_id.is_some() {
+                                    entries.push(("members", JsonValue::Array(members)));
+                                }
+                                JsonValue::object(entries)
+                            })
+                            .collect();
+                        let val = JsonValue::object(vec![
+                            ("count", JsonValue::Int(items.len() as i64)),
+                            ("communities", JsonValue::Array(items)),
+                        ]);
+                        ToolResult::ok_fenced(val.to_json_pretty())
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_god_nodes" => {
+                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20) as usize;
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => {
+                        ToolResult::ok_fenced(Self::god_nodes_json(&g, limit).to_json_pretty())
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_surprises" => {
+                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20) as usize;
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => {
+                        ToolResult::ok_fenced(Self::surprises_json(&g, limit).to_json_pretty())
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_questions" => {
+                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(15) as usize;
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => {
+                        ToolResult::ok_fenced(Self::questions_json(&g, limit).to_json_pretty())
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_hyperedges" => {
+                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(50) as usize;
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => {
+                        let items: Vec<JsonValue> = g
+                            .hyperedges
+                            .iter()
+                            .take(limit)
+                            .map(|h| {
+                                let members: Vec<JsonValue> = h
+                                    .node_ids
+                                    .iter()
+                                    .filter_map(|&id| g.nodes.get(id as usize))
+                                    .map(|n| JsonValue::Str(n.canonical_id.clone()))
+                                    .collect();
+                                JsonValue::object(vec![
+                                    ("id", JsonValue::Str(h.id.clone())),
+                                    ("label", JsonValue::Str(h.label.clone())),
+                                    ("relation", JsonValue::Str(h.relation.clone())),
+                                    (
+                                        "confidence",
+                                        JsonValue::Str(h.confidence.as_str().to_string()),
+                                    ),
+                                    ("members", JsonValue::Array(members)),
+                                ])
+                            })
+                            .collect();
+                        let val = JsonValue::object(vec![
+                            ("count", JsonValue::Int(items.len() as i64)),
+                            ("hyperedges", JsonValue::Array(items)),
+                        ]);
+                        ToolResult::ok_fenced(val.to_json_pretty())
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_get_section" => {
+                let Some(file) = args.get("file").and_then(JsonValue::as_str) else {
+                    return ToolResult::err(ErrorClass::InvalidParams, "missing 'file'");
+                };
+                let Some(heading) = args.get("heading").and_then(JsonValue::as_str) else {
+                    return ToolResult::err(ErrorClass::InvalidParams, "missing 'heading'");
+                };
+                match get_section(&root, file, heading) {
+                    Ok(sec) => {
+                        let redacted = redact(&sec, PrivacyMode::Redact)
+                            .map(|r| r.text)
+                            .unwrap_or(sec);
+                        ToolResult::ok_fenced(redacted)
+                    }
+                    Err(e) => {
+                        let class = if e.to_ascii_lowercase().contains("escape")
+                            || e.to_ascii_lowercase().contains("symlink")
+                            || e.to_ascii_lowercase().contains("traversal")
+                            || e.to_ascii_lowercase().contains("absolute")
+                        {
+                            ErrorClass::PolicyDenied
+                        } else {
+                            ErrorClass::NotFound
+                        };
+                        ToolResult::err(class, e)
+                    }
+                }
+            }
+            "atlas_cross_impact" => {
+                let mut targets: Vec<String> = args
+                    .get("targets")
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(single) = args.get("target").and_then(JsonValue::as_str) {
+                    if !single.trim().is_empty() {
+                        targets.push(single.trim().to_string());
+                    }
+                }
+                if targets.is_empty() {
+                    return ToolResult::err(
+                        ErrorClass::InvalidParams,
+                        "missing 'targets' or 'target'",
+                    );
+                }
+                let max_hops = args
+                    .get("max_hops")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(3) as usize;
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => {
+                        ToolResult::ok_fenced(cross_impact(&g, &targets, max_hops).to_json_pretty())
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_diff_impact" => {
+                let base_ref = args
+                    .get("base_ref")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("HEAD~1");
+                let head_ref = args
+                    .get("head_ref")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("HEAD");
+                let explicit_files: Option<Vec<String>> =
+                    args.get("files").and_then(JsonValue::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(String::from)
+                            .collect()
+                    });
+
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => {
+                        if let Some(files) = explicit_files {
+                            let rep = diff_impact_for_files(&g, base_ref, head_ref, &files, None);
+                            ToolResult::ok_fenced(rep.to_json().to_json_pretty())
+                        } else {
+                            match diff_impact(&g, &root, base_ref, head_ref, None) {
+                                Ok(rep) => ToolResult::ok_fenced(rep.to_json().to_json_pretty()),
+                                Err(e) => ToolResult::err(ErrorClass::Internal, e),
+                            }
+                        }
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_global_query" => {
+                let Some(q) = args.get("query").and_then(JsonValue::as_str) else {
+                    return ToolResult::err(ErrorClass::InvalidParams, "missing 'query'");
+                };
+                let repo_filter = args.get("repo").and_then(JsonValue::as_str);
+                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(25) as usize;
+                let global_path = match args.get("global_graph_path").and_then(JsonValue::as_str) {
+                    Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+                    _ => default_global_graph_paths().0,
+                };
+                match load_global_graph(&global_path) {
+                    Ok(gg) => {
+                        let out = global_query(&gg, q, repo_filter, limit);
+                        ToolResult::ok_fenced(out.to_json_pretty())
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_pr_impact" => {
+                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20) as usize;
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => {
+                        if let Some(prs_arr) = args.get("prs").and_then(JsonValue::as_array) {
+                            let parsed_prs: Vec<PrFiles> = prs_arr
+                                .iter()
+                                .map(|item| PrFiles {
+                                    number: item
+                                        .get("number")
+                                        .and_then(JsonValue::as_u64)
+                                        .unwrap_or(0),
+                                    title: item
+                                        .get("title")
+                                        .and_then(JsonValue::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    author: item
+                                        .get("author")
+                                        .and_then(JsonValue::as_str)
+                                        .unwrap_or("unknown")
+                                        .to_string(),
+                                    head_ref: item
+                                        .get("head_ref")
+                                        .and_then(JsonValue::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    base_ref: item
+                                        .get("base_ref")
+                                        .and_then(JsonValue::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    files: item
+                                        .get("files")
+                                        .and_then(JsonValue::as_array)
+                                        .map(|fs| {
+                                            fs.iter()
+                                                .filter_map(JsonValue::as_str)
+                                                .map(String::from)
+                                                .collect()
+                                        })
+                                        .unwrap_or_default(),
+                                })
+                                .collect();
+                            let out = analyze_pr_conflicts(&g, &parsed_prs);
+                            ToolResult::ok_fenced(out.to_json_pretty())
+                        } else {
+                            let out = analyze_repo_prs(&g, &root, limit);
+                            ToolResult::ok_fenced(out.to_json_pretty())
+                        }
+                    }
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_export" => {
+                let Some(format) = args.get("format").and_then(JsonValue::as_str) else {
+                    return ToolResult::err(ErrorClass::InvalidParams, "missing 'format'");
+                };
+                let out_dir = match args.get("out_dir").and_then(JsonValue::as_str) {
+                    Some(rel) if !rel.trim().is_empty() => {
+                        let p = Path::new(rel.trim());
+                        if p.is_absolute()
+                            || p.components()
+                                .any(|c| matches!(c, std::path::Component::ParentDir))
+                        {
+                            return ToolResult::err(
+                                ErrorClass::PolicyDenied,
+                                "out_dir must be a relative path confined inside project_dir",
+                            );
+                        }
+                        root.join(p)
+                    }
+                    _ => root.join(DEFAULT_ATLAS_DIR).join("exports"),
+                };
+                match self.load_graph_for_root(&root) {
+                    Ok(g) => match run_export_format(&g, &root, &out_dir, format) {
+                        Ok(written) => {
+                            let payload = JsonValue::object(vec![
+                                ("format", JsonValue::Str(format.to_string())),
+                                (
+                                    "out_dir",
+                                    JsonValue::Str(out_dir.to_string_lossy().into_owned()),
+                                ),
+                                ("file_count", JsonValue::Int(written.len() as i64)),
+                                (
+                                    "files",
+                                    JsonValue::Array(
+                                        written
+                                            .into_iter()
+                                            .map(|p| {
+                                                JsonValue::Str(p.to_string_lossy().into_owned())
+                                            })
+                                            .collect(),
+                                    ),
+                                ),
+                            ]);
+                            ToolResult::ok(payload.to_json_pretty())
+                        }
+                        Err(e) => ToolResult::err(ErrorClass::InvalidParams, e),
+                    },
+                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                }
+            }
+            "atlas_graph_stats" => match self.load_graph_for_root(&root) {
+                Ok(g) => ToolResult::ok_fenced(self.stats_json(&root, &g).to_json_pretty()),
+                Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+            },
+            _ => ToolResult::err(ErrorClass::NotFound, format!("unknown tool: {name}")),
+        }
+    }
+
+    fn resources(&self) -> Vec<ResourceSpec> {
+        vec![
+            ResourceSpec {
+                uri: "atlas://report".to_string(),
+                name: "Atlas Architecture Report".to_string(),
+                description: "14-section executive architecture report (GRAPH_REPORT.md)."
+                    .to_string(),
+                mime_type: "text/markdown".to_string(),
+            },
+            ResourceSpec {
+                uri: "atlas://stats".to_string(),
+                name: "Atlas Graph Statistics".to_string(),
+                description: "Graph metrics, modality counts, staleness status, and tool ledger."
+                    .to_string(),
+                mime_type: "application/json".to_string(),
+            },
+            ResourceSpec {
+                uri: "atlas://god-nodes".to_string(),
+                name: "Atlas God Nodes".to_string(),
+                description: "High-centrality hub and bridge nodes across communities.".to_string(),
+                mime_type: "application/json".to_string(),
+            },
+            ResourceSpec {
+                uri: "atlas://surprises".to_string(),
+                name: "Atlas Surprising Connections".to_string(),
+                description: "Unexpected cross-community and cross-modal bridges.".to_string(),
+                mime_type: "application/json".to_string(),
+            },
+            ResourceSpec {
+                uri: "atlas://audit".to_string(),
+                name: "Atlas Architecture Audit".to_string(),
+                description:
+                    "Local git diff impact, God-Node growth, confidence, and unresolved call audit."
+                        .to_string(),
+                mime_type: "application/json".to_string(),
+            },
+            ResourceSpec {
+                uri: "atlas://questions".to_string(),
+                name: "Atlas Suggested Questions".to_string(),
+                description: "5-family round-robin architectural review questions.".to_string(),
+                mime_type: "application/json".to_string(),
+            },
+        ]
+    }
+
+    fn read_resource(&self, uri: &str) -> Result<String, (ErrorClass, String)> {
+        let g = self
+            .load_graph_for_root(&self.default_root)
+            .map_err(|e| (ErrorClass::NotFound, e))?;
+
+        let raw = match uri {
+            "atlas://report" => {
+                let surprises = find_surprising_connections(&g, 20);
+                let questions = generate_questions(&g, 15);
+                let bin = self
+                    .default_root
+                    .join(DEFAULT_ATLAS_DIR)
+                    .join(ATLAS_BIN_NAME);
+                let stale = check_staleness(&self.default_root, &bin);
+                render_graph_report(&g, &surprises, &questions, None, Some(&stale.reason))
+            }
+            "atlas://stats" => self.stats_json(&self.default_root, &g).to_json_pretty(),
+            "atlas://god-nodes" => Self::god_nodes_json(&g, 25).to_json_pretty(),
+            "atlas://surprises" => Self::surprises_json(&g, 25).to_json_pretty(),
+            "atlas://audit" => {
+                let diff_json = match diff_impact(&g, &self.default_root, "HEAD~1", "HEAD", None) {
+                    Ok(rep) => rep.to_json(),
+                    Err(msg) => JsonValue::object(vec![("note", JsonValue::Str(msg))]),
+                };
+                let audit = JsonValue::object(vec![
+                    ("repo", JsonValue::Str(g.repo_name.clone())),
+                    ("god_nodes", Self::god_nodes_json(&g, 15)),
+                    ("diff_impact", diff_json),
+                    (
+                        "unresolved_calls",
+                        JsonValue::Int(g.unresolved_calls.len() as i64),
+                    ),
+                ]);
+                audit.to_json_pretty()
+            }
+            "atlas://questions" => Self::questions_json(&g, 20).to_json_pretty(),
+            _ => return Err((ErrorClass::NotFound, format!("unknown resource uri: {uri}"))),
+        };
+
+        Ok(fence_stored_data(&raw))
+    }
+}
+
+/// Runs the `atlas-mcp` server over stdio (default) or HTTP (`--http <addr>`).
+pub fn run_mcp_server(
+    repo_root: PathBuf,
+    access: Access,
+    http_addr: Option<String>,
+) -> Result<(), String> {
+    let handler = Arc::new(AtlasMcpHandler::new(repo_root));
+    validate_zero_overlap(&handler.tools())?;
+
+    if let Some(addr) = http_addr {
+        let cfg = ServerConfig {
+            bind_addr: addr,
+            max_threads: 16,
+            max_body_bytes: 4 * 1024 * 1024,
+            host_guard: true,
+            ..ServerConfig::default()
+        };
+        let server = HttpServer::bind(cfg).map_err(|e| format!("bind HTTP MCP server: {e}"))?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let h = Arc::clone(&handler);
+        let route_handler = Arc::new(move |req: &HttpRequest, _auth: AuthLevel| -> HttpResponse {
+            if req.method == "GET" && req.path == "/health" {
+                let body = JsonValue::object(vec![
+                    ("ok", JsonValue::Bool(true)),
+                    ("server", JsonValue::Str("atlas-mcp".to_string())),
+                    ("tools", JsonValue::Int(ATLAS_MCP_TOOL_NAMES.len() as i64)),
+                    (
+                        "resources",
+                        JsonValue::Int(ATLAS_MCP_RESOURCE_URIS.len() as i64),
+                    ),
+                ]);
+                return HttpResponse::json(200, &body);
+            }
+            if req.method == "POST" && (req.path == "/mcp" || req.path == "/") {
+                let line = match std::str::from_utf8(&req.body) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return HttpResponse::error_json(400, "invalid_utf8", "body must be UTF-8");
+                    }
+                };
+                match handle_jsonrpc_line(h.as_ref(), access, line) {
+                    Some(resp_json) => match JsonValue::parse(&resp_json) {
+                        Ok(val) => HttpResponse::json(200, &val),
+                        Err(_) => HttpResponse::text(200, &resp_json),
+                    },
+                    None => HttpResponse {
+                        status: 204,
+                        reason: "No Content",
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    },
+                }
+            } else {
+                HttpResponse::error_json(404, "not_found", "expected POST /mcp or GET /health")
+            }
+        });
+        server
+            .serve(shutdown, route_handler)
+            .map_err(|e| format!("serve HTTP MCP: {e}"))
+    } else {
+        serve_stdio(handler.as_ref(), access).map_err(|e| format!("serve stdio MCP: {e}"))
+    }
+}
+
+/// Entrypoint used by `src/bin/atlas_mcp.rs`.
+pub fn run_mcp_cli(args: &[String]) -> i32 {
+    let mut repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut access = Access::ReadWrite;
+    let mut http_addr: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo" | "--root" if i + 1 < args.len() => {
+                repo_root = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--readonly" | "--read-only" => {
+                access = Access::ReadOnly;
+                i += 1;
+            }
+            "--http" if i + 1 < args.len() => {
+                http_addr = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--version" | "-V" => {
+                println!("atlas-mcp {}", env!("CARGO_PKG_VERSION"));
+                return 0;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "atlas-mcp {}\n\nUsage: atlas-mcp [--repo <path>] [--readonly] [--http <addr>]",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("atlas-mcp: unknown argument: {other}");
+                return 2;
+            }
+        }
+    }
+
+    match run_mcp_server(repo_root, access, http_addr) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("atlas-mcp error: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{AtlasNode, Confidence, NodeKind};
+
+    #[test]
+    fn exposes_exact_15_non_overlapping_tools_and_6_resources() {
+        let mut g = AtlasGraph::new("mcp-test");
+        g.nodes.push(AtlasNode {
+            id: 0,
+            canonical_id: "src/main.rs::main".into(),
+            label: "main".into(),
+            kind: NodeKind::Function,
+            language: "rust".into(),
+            source_file: "src/main.rs".into(),
+            source_line: 1,
+            repo: "mcp-test".into(),
+            community: Some(0),
+            centrality: 0.5,
+            is_god_node: true,
+            confidence: Confidence::Extracted,
+            rationale: None,
+            metadata: BTreeMap::new(),
+        });
+        g.rebuild_csr();
+
+        let tmp = std::env::temp_dir().join("atlas-mcp-unit");
+        let handler = AtlasMcpHandler::with_preloaded_graph(tmp, g);
+
+        let tools = handler.tools();
+        assert_eq!(tools.len(), 15);
+        assert!(validate_zero_overlap(&tools).is_ok());
+
+        for expected in ATLAS_MCP_TOOL_NAMES {
+            assert!(
+                tools.iter().any(|t| t.name == *expected),
+                "missing expected tool {expected}"
+            );
+        }
+        for forbidden in FORBIDDEN_OVERLAP_TOOLS {
+            assert!(
+                !tools.iter().any(|t| t.name == *forbidden),
+                "forbidden overlapping tool exposed: {forbidden}"
+            );
+        }
+
+        let resources = handler.resources();
+        assert_eq!(resources.len(), 6);
+        for uri in ATLAS_MCP_RESOURCE_URIS {
+            assert!(resources.iter().any(|r| r.uri == *uri));
+            let content = handler.read_resource(uri).expect("read resource");
+            assert!(content.starts_with("<stored-data>\n"));
+            assert!(content.ends_with("\n</stored-data>"));
+        }
+
+        let stats_resp = handle_jsonrpc_line(
+            &handler,
+            Access::ReadOnly,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"atlas_graph_stats","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert!(stats_resp.contains("<stored-data>"));
+        assert!(stats_resp.contains("mcp-test"));
+    }
+}

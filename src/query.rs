@@ -1,0 +1,1332 @@
+//! Token-budgeted subgraph query with hub-transit blocking, 256-path weakest-hop
+//! shortest path, and structured concept explanation.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use crate::dedup::{damerau_levenshtein, jaro_winkler};
+use crate::types::{AtlasEdge, AtlasGraph, AtlasNode, Confidence, NodeKind};
+use crate::velum::json::JsonValue;
+
+const MAX_SHORTEST_PATHS_EVALUATED: usize = 256;
+
+/// Result of a token-budgeted [`query_subgraph`] search.
+#[derive(Debug, Clone)]
+pub struct QuerySubgraphResult {
+    pub query: String,
+    pub seed_ids: Vec<u32>,
+    pub node_ids: Vec<u32>,
+    pub edge_ids: Vec<u32>,
+    pub blocked_hubs: Vec<String>,
+    pub used_fuzzy: bool,
+    pub approx_chars: usize,
+    pub truncated: bool,
+}
+
+impl QuerySubgraphResult {
+    pub fn to_json(&self, graph: &AtlasGraph) -> JsonValue {
+        let seed_set: HashSet<u32> = self.seed_ids.iter().copied().collect();
+        let nodes = JsonValue::Array(
+            self.node_ids
+                .iter()
+                .filter_map(|&nid| {
+                    let n = graph.nodes.get(nid as usize)?;
+                    Some(JsonValue::object(vec![
+                        ("canonical_id", JsonValue::Str(n.canonical_id.clone())),
+                        ("centrality", JsonValue::Float(n.centrality)),
+                        (
+                            "community",
+                            match n.community {
+                                Some(c) => JsonValue::Int(c as i64),
+                                None => JsonValue::Null,
+                            },
+                        ),
+                        ("degree", JsonValue::Int(graph.degree(n.id) as i64)),
+                        ("id", JsonValue::Int(n.id as i64)),
+                        ("is_god_node", JsonValue::Bool(n.is_god_node)),
+                        ("is_seed", JsonValue::Bool(seed_set.contains(&n.id))),
+                        ("kind", JsonValue::Str(n.kind.as_str().into())),
+                        ("label", JsonValue::Str(n.label.clone())),
+                        ("language", JsonValue::Str(n.language.clone())),
+                        (
+                            "rationale",
+                            match &n.rationale {
+                                Some(r) => JsonValue::Str(r.clone()),
+                                None => JsonValue::Null,
+                            },
+                        ),
+                        ("repo", JsonValue::Str(n.repo.clone())),
+                        ("source_file", JsonValue::Str(n.source_file.clone())),
+                        ("source_line", JsonValue::Int(n.source_line as i64)),
+                    ]))
+                })
+                .collect(),
+        );
+
+        let edges = JsonValue::Array(
+            self.edge_ids
+                .iter()
+                .filter_map(|&eid| {
+                    let e = graph.edges.get(eid as usize)?;
+                    let src = graph.nodes.get(e.src as usize)?;
+                    let tgt = graph.nodes.get(e.tgt as usize)?;
+                    Some(JsonValue::object(vec![
+                        ("confidence", JsonValue::Str(e.confidence.as_str().into())),
+                        ("confidence_score", JsonValue::Float(e.confidence_score)),
+                        ("context", JsonValue::Str(e.context.clone())),
+                        ("id", JsonValue::Int(e.id as i64)),
+                        ("relation", JsonValue::Str(e.relation.clone())),
+                        ("source", JsonValue::Str(src.canonical_id.clone())),
+                        ("source_location", JsonValue::Str(e.source_location.clone())),
+                        ("target", JsonValue::Str(tgt.canonical_id.clone())),
+                        ("weight", JsonValue::Float(e.weight)),
+                    ]))
+                })
+                .collect(),
+        );
+
+        JsonValue::object(vec![
+            ("approx_chars", JsonValue::Int(self.approx_chars as i64)),
+            (
+                "blocked_hubs",
+                JsonValue::Array(
+                    self.blocked_hubs
+                        .iter()
+                        .map(|s| JsonValue::Str(s.clone()))
+                        .collect(),
+                ),
+            ),
+            ("edge_count", JsonValue::Int(self.edge_ids.len() as i64)),
+            ("edges", edges),
+            ("node_count", JsonValue::Int(self.node_ids.len() as i64)),
+            ("nodes", nodes),
+            ("query", JsonValue::Str(self.query.clone())),
+            (
+                "seeds",
+                JsonValue::Array(
+                    self.seed_ids
+                        .iter()
+                        .filter_map(|&id| {
+                            graph
+                                .nodes
+                                .get(id as usize)
+                                .map(|n| JsonValue::Str(n.canonical_id.clone()))
+                        })
+                        .collect(),
+                ),
+            ),
+            ("truncated", JsonValue::Bool(self.truncated)),
+            ("used_fuzzy", JsonValue::Bool(self.used_fuzzy)),
+        ])
+    }
+}
+
+/// One directed/undirected step along a [`PathResult`].
+#[derive(Debug, Clone)]
+pub struct PathHop {
+    pub from_id: u32,
+    pub to_id: u32,
+    pub edge_id: u32,
+    pub relation: String,
+    pub directed_forward: bool,
+    pub confidence: Confidence,
+    pub hop_strength: f64,
+}
+
+/// Result of 256-path weakest-hop [`shortest_path`].
+#[derive(Debug, Clone)]
+pub struct PathResult {
+    pub src_canonical: String,
+    pub tgt_canonical: String,
+    pub node_ids: Vec<u32>,
+    pub hops: Vec<PathHop>,
+    pub weakest_hop_score: f64,
+    pub paths_evaluated: usize,
+}
+
+impl PathResult {
+    pub fn to_json(&self, graph: &AtlasGraph) -> JsonValue {
+        let hops = JsonValue::Array(
+            self.hops
+                .iter()
+                .map(|h| {
+                    let from_c = graph
+                        .nodes
+                        .get(h.from_id as usize)
+                        .map(|n| n.canonical_id.as_str())
+                        .unwrap_or("");
+                    let to_c = graph
+                        .nodes
+                        .get(h.to_id as usize)
+                        .map(|n| n.canonical_id.as_str())
+                        .unwrap_or("");
+                    JsonValue::object(vec![
+                        ("confidence", JsonValue::Str(h.confidence.as_str().into())),
+                        ("directed_forward", JsonValue::Bool(h.directed_forward)),
+                        ("edge_id", JsonValue::Int(h.edge_id as i64)),
+                        ("from", JsonValue::Str(from_c.to_string())),
+                        ("hop_strength", JsonValue::Float(h.hop_strength)),
+                        ("relation", JsonValue::Str(h.relation.clone())),
+                        ("to", JsonValue::Str(to_c.to_string())),
+                    ])
+                })
+                .collect(),
+        );
+        let nodes = JsonValue::Array(
+            self.node_ids
+                .iter()
+                .filter_map(|&id| {
+                    graph
+                        .nodes
+                        .get(id as usize)
+                        .map(|n| JsonValue::Str(n.canonical_id.clone()))
+                })
+                .collect(),
+        );
+        JsonValue::object(vec![
+            ("hop_count", JsonValue::Int(self.hops.len() as i64)),
+            ("hops", hops),
+            ("nodes", nodes),
+            (
+                "paths_evaluated",
+                JsonValue::Int(self.paths_evaluated as i64),
+            ),
+            ("src", JsonValue::Str(self.src_canonical.clone())),
+            ("tgt", JsonValue::Str(self.tgt_canonical.clone())),
+            (
+                "weakest_hop_score",
+                JsonValue::Float(self.weakest_hop_score),
+            ),
+        ])
+    }
+}
+
+fn split_query_terms(input: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+
+    for raw in input.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        let lower_raw = raw.trim().to_ascii_lowercase();
+        if lower_raw.len() >= 2 && seen.insert(lower_raw.clone()) {
+            terms.push(lower_raw);
+        }
+        // Also split CamelCase / snake_case into sub-tokens
+        for sub in split_camel_snake(raw) {
+            if sub.len() >= 2 && seen.insert(sub.clone()) {
+                terms.push(sub);
+            }
+        }
+    }
+    terms
+}
+
+fn split_camel_snake(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+
+    for ch in s.chars() {
+        if !ch.is_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(cur.to_ascii_lowercase());
+                cur.clear();
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_uppercase() && prev_lower && !cur.is_empty() {
+            out.push(cur.to_ascii_lowercase());
+            cur.clear();
+        }
+        cur.push(ch);
+        prev_lower = ch.is_lowercase();
+    }
+    if !cur.is_empty() {
+        out.push(cur.to_ascii_lowercase());
+    }
+    out
+}
+
+fn char_trigrams(s: &str) -> BTreeSet<[char; 3]> {
+    let chars: Vec<char> = s.to_ascii_lowercase().chars().collect();
+    let mut set = BTreeSet::new();
+    if chars.len() >= 3 {
+        for win in chars.windows(3) {
+            set.insert([win[0], win[1], win[2]]);
+        }
+    }
+    set
+}
+
+fn trigram_jaccard(a: &BTreeSet<[char; 3]>, b: &BTreeSet<[char; 3]>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+fn node_searchable_blob(node: &AtlasNode) -> String {
+    let mut s = format!(
+        "{} {} {}",
+        node.label.to_ascii_lowercase(),
+        node.canonical_id.to_ascii_lowercase(),
+        node.source_file.to_ascii_lowercase()
+    );
+    if let Some(ref rat) = node.rationale {
+        s.push(' ');
+        s.push_str(&rat.to_ascii_lowercase());
+    }
+    s
+}
+
+fn estimate_node_chars(node: &AtlasNode) -> usize {
+    72 + node.canonical_id.len()
+        + node.label.len()
+        + node.source_file.len()
+        + node.language.len()
+        + node.rationale.as_ref().map_or(0, String::len)
+}
+
+fn estimate_edge_chars(edge: &AtlasEdge) -> usize {
+    56 + edge.relation.len() + edge.context.len() + edge.source_location.len()
+}
+
+fn hop_strength_of(edge: &AtlasEdge) -> f64 {
+    let cs = if edge.confidence_score.is_finite() && edge.confidence_score > 0.0 {
+        edge.confidence_score
+    } else {
+        edge.confidence.default_score()
+    };
+    let w = if edge.weight.is_finite() && edge.weight > 0.0 {
+        edge.weight
+    } else {
+        1.0
+    };
+    cs * w.min(2.0)
+}
+
+/// Token-budgeted architectural subgraph query featuring:
+/// - Character trigram + IDF squared-coverage scoring
+/// - Per-term seed guarantee so multi-term queries preserve every concept
+/// - Gated fuzzy fallback (Damerau-Levenshtein + Jaro-Winkler + identifier split)
+/// - Hub-transit blocking so BFS does not explode through high-degree God Nodes
+/// - Induced subgraph edges and seed-protected `(max_nodes, max_chars)` budget packing
+pub fn query_subgraph(
+    graph: &AtlasGraph,
+    query: &str,
+    max_nodes: usize,
+    max_chars: usize,
+    fuzzy: bool,
+) -> QuerySubgraphResult {
+    let n = graph.node_count();
+    if n == 0 || max_nodes == 0 {
+        return QuerySubgraphResult {
+            query: query.to_string(),
+            seed_ids: Vec::new(),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+            blocked_hubs: Vec::new(),
+            used_fuzzy: false,
+            approx_chars: 0,
+            truncated: false,
+        };
+    }
+
+    let char_budget = if max_chars == 0 {
+        usize::MAX
+    } else {
+        max_chars
+    };
+    let q_trim = query.trim();
+    let q_lower = q_trim.to_ascii_lowercase();
+    let terms = split_query_terms(q_trim);
+    let q_trigrams = char_trigrams(&q_lower);
+
+    let blobs: Vec<String> = graph.nodes.iter().map(node_searchable_blob).collect();
+    let node_ident_tokens: Vec<Vec<String>> = graph
+        .nodes
+        .iter()
+        .map(|nd| {
+            let mut toks = split_camel_snake(&nd.label);
+            toks.extend(split_camel_snake(&nd.source_file));
+            toks
+        })
+        .collect();
+
+    // Compute document frequency & IDF per query term.
+    let mut idfs = vec![1.0_f64; terms.len()];
+    let mut term_best: Vec<Option<(u32, f64)>> = vec![None; terms.len()];
+    for (ti, term) in terms.iter().enumerate() {
+        let df = blobs.iter().filter(|b| b.contains(term.as_str())).count();
+        idfs[ti] = ((n as f64 + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
+    }
+
+    let mut scores = vec![0.0_f64; n];
+    let mut term_matched_any = vec![false; terms.len()];
+
+    if q_trim.is_empty() {
+        // Empty query returns highest-centrality / god-node overview.
+        for (i, nd) in graph.nodes.iter().enumerate() {
+            scores[i] = nd.centrality * 10.0
+                + (graph.degree(i as u32) as f64) * 0.25
+                + if nd.is_god_node { 5.0 } else { 0.0 };
+        }
+    } else {
+        for (i, nd) in graph.nodes.iter().enumerate() {
+            let blob = &blobs[i];
+            let lbl_lower = nd.label.to_ascii_lowercase();
+            let cid_lower = nd.canonical_id.to_ascii_lowercase();
+
+            let mut exact_bonus = 0.0_f64;
+            if cid_lower == q_lower || lbl_lower == q_lower {
+                exact_bonus += 15.0;
+            } else if lbl_lower.contains(&q_lower) || cid_lower.contains(&q_lower) {
+                exact_bonus += 6.0;
+            }
+
+            let mut matched_terms = 0usize;
+            let mut idf_sum = 0.0_f64;
+            for (ti, term) in terms.iter().enumerate() {
+                let token_hit = node_ident_tokens[i].iter().any(|t| t == term);
+                let substr_hit = blob.contains(term.as_str());
+                if token_hit || substr_hit {
+                    term_matched_any[ti] = true;
+                    matched_terms += 1;
+                    let w = if token_hit { 1.35 } else { 1.0 };
+                    let contrib = idfs[ti] * w;
+                    idf_sum += contrib;
+                    let term_score = contrib + if lbl_lower == *term { 8.0 } else { 0.0 };
+                    let replace = match term_best[ti] {
+                        None => true,
+                        Some((prev_id, prev_s)) => {
+                            term_score > prev_s
+                                || ((term_score - prev_s).abs() <= 1e-12 && (i as u32) < prev_id)
+                        }
+                    };
+                    if replace {
+                        term_best[ti] = Some((i as u32, term_score));
+                    }
+                }
+            }
+
+            let cov_sq = if terms.is_empty() {
+                0.0
+            } else {
+                let c = matched_terms as f64 / terms.len() as f64;
+                c * c
+            };
+
+            let node_tri = char_trigrams(&lbl_lower);
+            let tri_sim = trigram_jaccard(&q_trigrams, &node_tri);
+
+            let total = exact_bonus + idf_sum * cov_sq + tri_sim * 3.5;
+            if total > 0.0 {
+                scores[i] = total;
+            }
+        }
+    }
+
+    // Gated fuzzy fallback when enabled and exact/trigram hits are missing or incomplete.
+    let mut used_fuzzy = false;
+    let exact_hit_count = scores.iter().filter(|&&s| s >= 1.5).count();
+    let has_unmatched_term = terms
+        .iter()
+        .enumerate()
+        .any(|(ti, t)| t.chars().count() >= 3 && !term_matched_any[ti]);
+
+    if fuzzy && !q_trim.is_empty() && (exact_hit_count < 3 || has_unmatched_term) {
+        let mut fuzzy_terms: Vec<(usize, &str)> = terms
+            .iter()
+            .enumerate()
+            .filter(|(ti, t)| {
+                t.chars().count() >= 3 && (!term_matched_any[*ti] || exact_hit_count == 0)
+            })
+            .map(|(ti, t)| (ti, t.as_str()))
+            .collect();
+        if fuzzy_terms.is_empty() && q_lower.chars().count() >= 3 {
+            fuzzy_terms.push((0, q_lower.as_str()));
+        }
+
+        for (i, nd) in graph.nodes.iter().enumerate() {
+            let lbl_lower = nd.label.to_ascii_lowercase();
+            let mut fuzzy_boost = 0.0_f64;
+            for &(ti, qterm) in &fuzzy_terms {
+                let qlen = qterm.chars().count();
+                let max_edit = if qlen <= 5 { 1 } else { 2 };
+
+                let mut best_sim = 0.0_f64;
+                // Check full label and identifier sub-tokens
+                for cand in std::iter::once(lbl_lower.as_str())
+                    .chain(node_ident_tokens[i].iter().map(String::as_str))
+                {
+                    let clen = cand.chars().count();
+                    if clen < 3 || qlen.abs_diff(clen) > max_edit + 2 {
+                        continue;
+                    }
+                    let jw = jaro_winkler(qterm, cand);
+                    let dl = damerau_levenshtein(qterm, cand);
+                    if jw >= 0.80 || dl <= max_edit {
+                        let dl_sim = 1.0 - (dl as f64 / qlen.max(clen) as f64);
+                        let sim = 0.55 * jw + 0.45 * dl_sim;
+                        if sim > best_sim {
+                            best_sim = sim;
+                        }
+                    }
+                }
+
+                if best_sim >= 0.72 {
+                    used_fuzzy = true;
+                    let gain = best_sim * 4.5;
+                    fuzzy_boost += gain;
+                    if ti < term_best.len() {
+                        let replace = match term_best[ti] {
+                            None => true,
+                            Some((_, prev_s)) => gain > prev_s,
+                        };
+                        if replace {
+                            term_best[ti] = Some((i as u32, gain));
+                        }
+                    }
+                }
+            }
+            if fuzzy_boost > 0.0 {
+                scores[i] += fuzzy_boost;
+            }
+        }
+    }
+
+    // Select seed nodes with per-term seed guarantee!
+    let seed_cap = (max_nodes / 2).max(1).min(max_nodes);
+    let mut seed_ids: Vec<u32> = Vec::new();
+    let mut seed_set: HashSet<u32> = HashSet::new();
+
+    // 1. Per-term guaranteed top seed first
+    for best in term_best.into_iter().flatten() {
+        if seed_ids.len() >= seed_cap {
+            break;
+        }
+        if seed_set.insert(best.0) {
+            seed_ids.push(best.0);
+        }
+    }
+
+    // 2. Fill remaining seeds by overall score
+    let mut ranked_all: Vec<(u32, f64)> = scores
+        .iter()
+        .enumerate()
+        .filter(|&(_, &s)| s > 0.0)
+        .map(|(i, &s)| (i as u32, s))
+        .collect();
+    ranked_all.sort_by(|a, b| {
+        b.1.total_cmp(&a.1).then_with(|| {
+            graph.nodes[a.0 as usize]
+                .canonical_id
+                .cmp(&graph.nodes[b.0 as usize].canonical_id)
+        })
+    });
+
+    for (nid, _) in &ranked_all {
+        if seed_ids.len() >= seed_cap {
+            break;
+        }
+        if seed_set.insert(*nid) {
+            seed_ids.push(*nid);
+        }
+    }
+
+    // Re-sort seeds by score DESC so budget packing always protects highest-relevance seeds first.
+    seed_ids.sort_by(|&a, &b| {
+        scores[b as usize]
+            .total_cmp(&scores[a as usize])
+            .then_with(|| a.cmp(&b))
+    });
+
+    if seed_ids.is_empty() {
+        return QuerySubgraphResult {
+            query: query.to_string(),
+            seed_ids: Vec::new(),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+            blocked_hubs: Vec::new(),
+            used_fuzzy,
+            approx_chars: 0,
+            truncated: false,
+        };
+    }
+
+    // Hub-transit-blocked BFS expansion up to depth 2.
+    let avg_deg = (2 * graph.edge_count()) / n.max(1);
+    let hub_degree_threshold = if n >= 8 {
+        (avg_deg * 3).max(12)
+    } else {
+        usize::MAX
+    };
+
+    let mut depth_map: HashMap<u32, usize> = HashMap::new();
+    let mut rank_map: HashMap<u32, f64> = HashMap::new();
+    let mut queue: VecDeque<(u32, usize)> = VecDeque::new();
+    let mut blocked_hubs_set: BTreeSet<String> = BTreeSet::new();
+
+    for &sid in &seed_ids {
+        depth_map.insert(sid, 0);
+        rank_map.insert(sid, scores[sid as usize]);
+        queue.push_back((sid, 0));
+    }
+
+    while let Some((u, depth)) = queue.pop_front() {
+        if depth >= 2 {
+            continue;
+        }
+        // Hub-transit blocking: never expand BFS transit through a non-seed God Node / hub!
+        let is_hub = graph.nodes[u as usize].is_god_node || graph.degree(u) >= hub_degree_threshold;
+        if !seed_set.contains(&u) && is_hub {
+            blocked_hubs_set.insert(graph.nodes[u as usize].canonical_id.clone());
+            continue;
+        }
+
+        let mut incident: Vec<(u32, f64)> = Vec::new();
+        for &eid in graph
+            .out_edge_ids(u)
+            .iter()
+            .chain(graph.in_edge_ids(u).iter())
+        {
+            let Some(edge) = graph.edges.get(eid as usize) else {
+                continue;
+            };
+            let v = if edge.src == u { edge.tgt } else { edge.src };
+            if v == u {
+                continue;
+            }
+            incident.push((v, hop_strength_of(edge)));
+        }
+        incident.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        for (v, strength) in incident {
+            let next_depth = depth + 1;
+            let cand_rank = scores[v as usize] + strength / (next_depth as f64);
+            if let std::collections::hash_map::Entry::Vacant(e) = depth_map.entry(v) {
+                e.insert(next_depth);
+                rank_map.insert(v, cand_rank);
+                let v_is_hub =
+                    graph.nodes[v as usize].is_god_node || graph.degree(v) >= hub_degree_threshold;
+                if !seed_set.contains(&v) && v_is_hub {
+                    blocked_hubs_set.insert(graph.nodes[v as usize].canonical_id.clone());
+                    // Include hub as leaf boundary, do NOT push to queue for transit!
+                } else {
+                    queue.push_back((v, next_depth));
+                }
+            } else if let Some(prev_rank) = rank_map.get_mut(&v) {
+                if cand_rank > *prev_rank {
+                    *prev_rank = cand_rank;
+                }
+            }
+        }
+    }
+
+    // Order candidates: seeds first (protected), then hop-1, then hop-2.
+    let mut candidates: Vec<(u32, usize, f64)> = depth_map
+        .into_iter()
+        .map(|(nid, d)| (nid, d, *rank_map.get(&nid).unwrap_or(&0.0)))
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    // Seed-protected budget packing (`max_nodes`, `max_chars`).
+    let mut selected_nodes: Vec<u32> = Vec::new();
+    let mut selected_set: HashSet<u32> = HashSet::new();
+    let mut approx_chars = 0usize;
+    let mut truncated = false;
+
+    for (nid, depth, _) in candidates {
+        if selected_nodes.len() >= max_nodes {
+            truncated = true;
+            break;
+        }
+        let node_cost = estimate_node_chars(&graph.nodes[nid as usize]);
+        // Estimate newly induced edge cost if we add `nid`.
+        let mut new_edge_cost = 0usize;
+        for &eid in graph
+            .out_edge_ids(nid)
+            .iter()
+            .chain(graph.in_edge_ids(nid).iter())
+        {
+            if let Some(edge) = graph.edges.get(eid as usize) {
+                let other = if edge.src == nid { edge.tgt } else { edge.src };
+                if selected_set.contains(&other) {
+                    new_edge_cost += estimate_edge_chars(edge);
+                }
+            }
+        }
+
+        let projected = approx_chars + node_cost + new_edge_cost;
+        if projected > char_budget && !selected_nodes.is_empty() {
+            // Protect top seeds if they can fit within a small grace margin only when no non-seeds packed;
+            // strictly honor max_chars for all subsequent entries!
+            if depth > 0 || approx_chars >= char_budget {
+                truncated = true;
+                continue;
+            }
+        }
+
+        selected_nodes.push(nid);
+        selected_set.insert(nid);
+        approx_chars = projected;
+    }
+
+    // Compute all induced subgraph edges between selected nodes.
+    let mut edge_ids: Vec<u32> = graph
+        .edges
+        .iter()
+        .filter(|e| selected_set.contains(&e.src) && selected_set.contains(&e.tgt))
+        .map(|e| e.id)
+        .collect();
+    edge_ids.sort_by(|&a, &b| {
+        let ea = &graph.edges[a as usize];
+        let eb = &graph.edges[b as usize];
+        eb.confidence
+            .cmp(&ea.confidence)
+            .then_with(|| hop_strength_of(eb).total_cmp(&hop_strength_of(ea)))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let kept_seeds: Vec<u32> = seed_ids
+        .into_iter()
+        .filter(|id| selected_set.contains(id))
+        .collect();
+
+    QuerySubgraphResult {
+        query: query.to_string(),
+        seed_ids: kept_seeds,
+        node_ids: selected_nodes,
+        edge_ids,
+        blocked_hubs: blocked_hubs_set.into_iter().collect(),
+        used_fuzzy,
+        approx_chars,
+        truncated,
+    }
+}
+
+fn resolve_single_node(graph: &AtlasGraph, query: &str) -> Option<u32> {
+    let q = query.trim();
+    if q.is_empty() || graph.nodes.is_empty() {
+        return None;
+    }
+    if let Some(&id) = graph.id_to_idx.get(q) {
+        return Some(id);
+    }
+    let ql = q.to_ascii_lowercase();
+    if let Some(node) = graph
+        .nodes
+        .iter()
+        .find(|n| n.canonical_id.to_ascii_lowercase() == ql)
+    {
+        return Some(node.id);
+    }
+    if let Some(node) = graph
+        .nodes
+        .iter()
+        .find(|n| n.label.to_ascii_lowercase() == ql)
+    {
+        return Some(node.id);
+    }
+    let sub = query_subgraph(graph, q, 1, 0, true);
+    sub.seed_ids.first().copied()
+}
+
+/// Enumerate up to 256 simple shortest / near-shortest paths between `src_query` and `tgt_query`
+/// and return the path maximizing the weakest-hop bottleneck edge strength.
+pub fn shortest_path(
+    graph: &AtlasGraph,
+    src_query: &str,
+    tgt_query: &str,
+    max_depth: usize,
+) -> Option<PathResult> {
+    let src = resolve_single_node(graph, src_query)?;
+    let tgt = resolve_single_node(graph, tgt_query)?;
+    let n = graph.node_count();
+
+    if src == tgt {
+        let canon = graph.nodes[src as usize].canonical_id.clone();
+        return Some(PathResult {
+            src_canonical: canon.clone(),
+            tgt_canonical: canon,
+            node_ids: vec![src],
+            hops: Vec::new(),
+            weakest_hop_score: 1.0,
+            paths_evaluated: 1,
+        });
+    }
+    if max_depth == 0 {
+        return None;
+    }
+
+    // Build undirected simple neighbor list storing best connecting edge per (u, v) pair.
+    // Tuple: (neighbor, edge_id, directed_forward, strength)
+    let mut adj: Vec<Vec<(u32, u32, bool, f64)>> = vec![Vec::new(); n];
+    let mut best_edge: BTreeMap<(u32, u32), (u32, bool, f64)> = BTreeMap::new();
+    for edge in &graph.edges {
+        if edge.src == edge.tgt || (edge.src as usize) >= n || (edge.tgt as usize) >= n {
+            continue;
+        }
+        let s = hop_strength_of(edge);
+        let fwd_key = (edge.src, edge.tgt);
+        let replace_fwd = match best_edge.get(&fwd_key) {
+            None => true,
+            Some(&(eid, _, prev_s)) => s > prev_s || ((s - prev_s).abs() <= 1e-12 && edge.id < eid),
+        };
+        if replace_fwd {
+            best_edge.insert(fwd_key, (edge.id, true, s));
+        }
+
+        let rev_key = (edge.tgt, edge.src);
+        let replace_rev = match best_edge.get(&rev_key) {
+            None => true,
+            Some(&(eid, prev_fwd, prev_s)) => {
+                s > prev_s || ((s - prev_s).abs() <= 1e-12 && !prev_fwd && edge.id < eid)
+            }
+        };
+        if replace_rev {
+            best_edge.insert(rev_key, (edge.id, false, s));
+        }
+    }
+    for ((u, v), (eid, fwd, s)) in best_edge {
+        adj[u as usize].push((v, eid, fwd, s));
+    }
+    for list in &mut adj {
+        // Explore stronger edges first so 256-path cap favors high-confidence paths.
+        list.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    // BFS from `tgt` to get exact shortest remaining hops `dist_to_tgt[u]`.
+    let mut dist_to_tgt = vec![usize::MAX; n];
+    let mut q = VecDeque::new();
+    dist_to_tgt[tgt as usize] = 0;
+    q.push_back(tgt);
+    while let Some(u) = q.pop_front() {
+        let du = dist_to_tgt[u as usize];
+        if du >= max_depth {
+            continue;
+        }
+        for &(v, _, _, _) in &adj[u as usize] {
+            if dist_to_tgt[v as usize] == usize::MAX {
+                dist_to_tgt[v as usize] = du + 1;
+                q.push_back(v);
+            }
+        }
+    }
+
+    let min_dist = dist_to_tgt[src as usize];
+    if min_dist == usize::MAX || min_dist > max_depth {
+        return None;
+    }
+
+    let search_max_depth = max_depth.min(min_dist.saturating_add(2));
+
+    struct CandidatePath {
+        node_ids: Vec<u32>,
+        hops: Vec<PathHop>,
+        weakest: f64,
+        avg_strength: f64,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs_paths(
+        graph: &AtlasGraph,
+        adj: &[Vec<(u32, u32, bool, f64)>],
+        dist_to_tgt: &[usize],
+        cur: u32,
+        tgt: u32,
+        target_depth: usize,
+        visited: &mut [bool],
+        cur_nodes: &mut Vec<u32>,
+        cur_hops: &mut Vec<PathHop>,
+        cur_weakest: f64,
+        cur_sum: f64,
+        out: &mut Vec<CandidatePath>,
+    ) {
+        if out.len() >= MAX_SHORTEST_PATHS_EVALUATED {
+            return;
+        }
+        let depth = cur_hops.len();
+        if cur == tgt {
+            if depth == target_depth {
+                let avg = if depth == 0 {
+                    1.0
+                } else {
+                    cur_sum / depth as f64
+                };
+                out.push(CandidatePath {
+                    node_ids: cur_nodes.clone(),
+                    hops: cur_hops.clone(),
+                    weakest: cur_weakest,
+                    avg_strength: avg,
+                });
+            }
+            return;
+        }
+        let remaining = target_depth.saturating_sub(depth);
+        if remaining == 0 || dist_to_tgt[cur as usize] > remaining {
+            return;
+        }
+
+        for &(next, eid, fwd, strength) in &adj[cur as usize] {
+            if out.len() >= MAX_SHORTEST_PATHS_EVALUATED {
+                break;
+            }
+            if visited[next as usize] || dist_to_tgt[next as usize] > remaining - 1 {
+                continue;
+            }
+            let edge = &graph.edges[eid as usize];
+            visited[next as usize] = true;
+            cur_nodes.push(next);
+            cur_hops.push(PathHop {
+                from_id: cur,
+                to_id: next,
+                edge_id: eid,
+                relation: edge.relation.clone(),
+                directed_forward: fwd,
+                confidence: edge.confidence,
+                hop_strength: strength,
+            });
+            dfs_paths(
+                graph,
+                adj,
+                dist_to_tgt,
+                next,
+                tgt,
+                target_depth,
+                visited,
+                cur_nodes,
+                cur_hops,
+                cur_weakest.min(strength),
+                cur_sum + strength,
+                out,
+            );
+            cur_hops.pop();
+            cur_nodes.pop();
+            visited[next as usize] = false;
+        }
+    }
+
+    let mut candidates: Vec<CandidatePath> = Vec::new();
+    let mut visited = vec![false; n];
+    visited[src as usize] = true;
+    let mut cur_nodes = vec![src];
+    let mut cur_hops = Vec::new();
+
+    for depth_limit in min_dist..=search_max_depth {
+        if candidates.len() >= MAX_SHORTEST_PATHS_EVALUATED {
+            break;
+        }
+        dfs_paths(
+            graph,
+            &adj,
+            &dist_to_tgt,
+            src,
+            tgt,
+            depth_limit,
+            &mut visited,
+            &mut cur_nodes,
+            &mut cur_hops,
+            f64::INFINITY,
+            0.0,
+            &mut candidates,
+        );
+    }
+
+    let paths_evaluated = candidates.len();
+    if paths_evaluated == 0 {
+        return None;
+    }
+
+    candidates.sort_by(|a, b| {
+        b.weakest
+            .total_cmp(&a.weakest)
+            .then_with(|| a.hops.len().cmp(&b.hops.len()))
+            .then_with(|| b.avg_strength.total_cmp(&a.avg_strength))
+            .then_with(|| a.node_ids.cmp(&b.node_ids))
+    });
+
+    let best = candidates.remove(0);
+    Some(PathResult {
+        src_canonical: graph.nodes[src as usize].canonical_id.clone(),
+        tgt_canonical: graph.nodes[tgt as usize].canonical_id.clone(),
+        node_ids: best.node_ids,
+        hops: best.hops,
+        weakest_hop_score: if best.weakest.is_finite() {
+            best.weakest
+        } else {
+            1.0
+        },
+        paths_evaluated,
+    })
+}
+
+/// Produce a structured architectural explanation of a concept/symbol, enriched with
+/// community context, incoming/outgoing relationships, hyperedges, and attached memories.
+pub fn explain_concept(graph: &AtlasGraph, query: &str, attached_memories: &[String]) -> JsonValue {
+    let Some(anchor_id) = resolve_single_node(graph, query) else {
+        return JsonValue::object(vec![
+            (
+                "attached_memories",
+                JsonValue::Array(
+                    attached_memories
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
+            ),
+            ("found", JsonValue::Bool(false)),
+            ("query", JsonValue::Str(query.to_string())),
+        ]);
+    };
+
+    let node = &graph.nodes[anchor_id as usize];
+    let community_info = node.community.and_then(|cid| {
+        graph.communities.iter().find(|c| c.id == cid).map(|c| {
+            JsonValue::object(vec![
+                ("cohesion", JsonValue::Float(c.cohesion)),
+                ("id", JsonValue::Int(c.id as i64)),
+                ("label", JsonValue::Str(c.label.clone())),
+                ("member_count", JsonValue::Int(c.members.len() as i64)),
+            ])
+        })
+    });
+
+    let mut outgoing_by_rel: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut incoming_by_rel: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut cross_modal: Vec<JsonValue> = Vec::new();
+
+    for &eid in graph.out_edge_ids(anchor_id) {
+        if let Some(edge) = graph.edges.get(eid as usize) {
+            if let Some(tgt) = graph.nodes.get(edge.tgt as usize) {
+                outgoing_by_rel
+                    .entry(edge.relation.clone())
+                    .or_default()
+                    .push(tgt.canonical_id.clone());
+                if node.kind.is_non_code_modal() != tgt.kind.is_non_code_modal()
+                    || matches!(
+                        tgt.kind,
+                        NodeKind::Table | NodeKind::Resource | NodeKind::Adr
+                    )
+                {
+                    cross_modal.push(JsonValue::object(vec![
+                        ("direction", JsonValue::Str("outgoing".into())),
+                        ("kind", JsonValue::Str(tgt.kind.as_str().into())),
+                        ("node", JsonValue::Str(tgt.canonical_id.clone())),
+                        ("relation", JsonValue::Str(edge.relation.clone())),
+                    ]));
+                }
+            }
+        }
+    }
+
+    for &eid in graph.in_edge_ids(anchor_id) {
+        if let Some(edge) = graph.edges.get(eid as usize) {
+            if let Some(src) = graph.nodes.get(edge.src as usize) {
+                incoming_by_rel
+                    .entry(edge.relation.clone())
+                    .or_default()
+                    .push(src.canonical_id.clone());
+                if node.kind.is_non_code_modal() != src.kind.is_non_code_modal()
+                    || matches!(
+                        src.kind,
+                        NodeKind::Table | NodeKind::Resource | NodeKind::Adr
+                    )
+                {
+                    cross_modal.push(JsonValue::object(vec![
+                        ("direction", JsonValue::Str("incoming".into())),
+                        ("kind", JsonValue::Str(src.kind.as_str().into())),
+                        ("node", JsonValue::Str(src.canonical_id.clone())),
+                        ("relation", JsonValue::Str(edge.relation.clone())),
+                    ]));
+                }
+            }
+        }
+    }
+
+    let map_to_obj = |m: BTreeMap<String, Vec<String>>| -> JsonValue {
+        JsonValue::Object(
+            m.into_iter()
+                .map(|(rel, mut targets)| {
+                    targets.sort();
+                    targets.dedup();
+                    (
+                        rel,
+                        JsonValue::Array(targets.into_iter().map(JsonValue::Str).collect()),
+                    )
+                })
+                .collect(),
+        )
+    };
+
+    let hyperedges = JsonValue::Array(
+        graph
+            .hyperedges
+            .iter()
+            .filter(|h| h.node_ids.contains(&anchor_id))
+            .map(|h| {
+                JsonValue::object(vec![
+                    ("id", JsonValue::Str(h.id.clone())),
+                    ("label", JsonValue::Str(h.label.clone())),
+                    ("relation", JsonValue::Str(h.relation.clone())),
+                ])
+            })
+            .collect(),
+    );
+
+    JsonValue::object(vec![
+        (
+            "attached_memories",
+            JsonValue::Array(
+                attached_memories
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::Str)
+                    .collect(),
+            ),
+        ),
+        ("canonical_id", JsonValue::Str(node.canonical_id.clone())),
+        ("centrality", JsonValue::Float(node.centrality)),
+        ("community", community_info.unwrap_or(JsonValue::Null)),
+        ("cross_modal_links", JsonValue::Array(cross_modal)),
+        ("degree", JsonValue::Int(graph.degree(anchor_id) as i64)),
+        ("found", JsonValue::Bool(true)),
+        ("hyperedges", hyperedges),
+        ("incoming", map_to_obj(incoming_by_rel)),
+        ("is_god_node", JsonValue::Bool(node.is_god_node)),
+        ("kind", JsonValue::Str(node.kind.as_str().into())),
+        ("label", JsonValue::Str(node.label.clone())),
+        ("language", JsonValue::Str(node.language.clone())),
+        ("outgoing", map_to_obj(outgoing_by_rel)),
+        ("query", JsonValue::Str(query.to_string())),
+        (
+            "rationale",
+            match &node.rationale {
+                Some(r) => JsonValue::Str(r.clone()),
+                None => JsonValue::Null,
+            },
+        ),
+        ("repo", JsonValue::Str(node.repo.clone())),
+        ("source_file", JsonValue::Str(node.source_file.clone())),
+        ("source_line", JsonValue::Int(node.source_line as i64)),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::build_graph;
+    use crate::types::{ExtractedUnit, RawEdge, RawNode};
+
+    fn mk_node(id: &str, label: &str, file: &str) -> RawNode {
+        RawNode {
+            canonical_id: id.to_string(),
+            label: label.to_string(),
+            kind: NodeKind::Function,
+            language: "rust".to_string(),
+            source_file: file.to_string(),
+            source_line: 1,
+            confidence: Confidence::Extracted,
+            rationale: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn mk_edge(src: &str, tgt: &str, rel: &str, conf: Confidence, score: f64) -> RawEdge {
+        RawEdge {
+            src_canonical: src.to_string(),
+            tgt_canonical: tgt.to_string(),
+            relation: rel.to_string(),
+            confidence: conf,
+            confidence_score: score,
+            weight: 1.0,
+            context: String::new(),
+            source_file: "src/lib.rs".to_string(),
+            source_location: "src/lib.rs:1".to_string(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn query_subgraph_blocks_hub_transit_and_rescues_fuzzy_typos() {
+        let nodes = vec![
+            mk_node("auth::PaymentValidator", "PaymentValidator", "src/auth.rs"),
+            mk_node("core::GodHub", "GodHub", "src/hub.rs"),
+            mk_node("far::UnrelatedBilling", "UnrelatedBilling", "src/far.rs"),
+            mk_node("auth::TokenCheck", "TokenCheck", "src/auth.rs"),
+        ];
+        let edges = vec![
+            mk_edge(
+                "auth::PaymentValidator",
+                "core::GodHub",
+                "calls",
+                Confidence::Extracted,
+                1.0,
+            ),
+            mk_edge(
+                "core::GodHub",
+                "far::UnrelatedBilling",
+                "calls",
+                Confidence::Extracted,
+                1.0,
+            ),
+            mk_edge(
+                "auth::PaymentValidator",
+                "auth::TokenCheck",
+                "calls",
+                Confidence::Extracted,
+                1.0,
+            ),
+        ];
+        let mut g = build_graph(
+            "demo",
+            &[ExtractedUnit {
+                source_file: "src/lib.rs".to_string(),
+                content_sha256: "h".to_string(),
+                language: "rust".to_string(),
+                tier: "ast".to_string(),
+                nodes,
+                edges,
+                hyperedges: Vec::new(),
+                unresolved_calls: Vec::new(),
+            }],
+        );
+        let hub_idx = g.id_to_idx["core::GodHub"] as usize;
+        g.nodes[hub_idx].is_god_node = true;
+
+        // Typo query rescued via fuzzy fallback + hub-transit blocking stops BFS at GodHub!
+        let res = query_subgraph(&g, "PaymnetValidator", 10, 4000, true);
+        assert!(res.used_fuzzy);
+        let picked: HashSet<&str> = res
+            .node_ids
+            .iter()
+            .map(|&id| g.nodes[id as usize].canonical_id.as_str())
+            .collect();
+        assert!(picked.contains("auth::PaymentValidator"));
+        assert!(picked.contains("auth::TokenCheck"));
+        assert!(picked.contains("core::GodHub"));
+        assert!(!picked.contains("far::UnrelatedBilling"));
+        assert!(res.blocked_hubs.contains(&"core::GodHub".to_string()));
+    }
+
+    #[test]
+    fn shortest_path_maximizes_weakest_hop_over_ambiguous_shortcut() {
+        let nodes = vec![
+            mk_node("A", "StartNode", "src/a.rs"),
+            mk_node("W", "WeakMid", "src/w.rs"),
+            mk_node("S1", "StrongMid1", "src/s1.rs"),
+            mk_node("S2", "StrongMid2", "src/s2.rs"),
+            mk_node("B", "EndNode", "src/b.rs"),
+        ];
+        let edges = vec![
+            // 2-hop path via W with AMBIGUOUS weak hop (0.30)
+            mk_edge("A", "W", "calls", Confidence::Extracted, 1.0),
+            mk_edge("W", "B", "calls", Confidence::Ambiguous, 0.30),
+            // 3-hop path via S1 -> S2 with all EXTRACTED (1.0)
+            mk_edge("A", "S1", "calls", Confidence::Extracted, 1.0),
+            mk_edge("S1", "S2", "calls", Confidence::Extracted, 1.0),
+            mk_edge("S2", "B", "calls", Confidence::Extracted, 1.0),
+        ];
+        let g = build_graph(
+            "paths",
+            &[ExtractedUnit {
+                source_file: "src/lib.rs".to_string(),
+                content_sha256: "p".to_string(),
+                language: "rust".to_string(),
+                tier: "ast".to_string(),
+                nodes,
+                edges,
+                hyperedges: Vec::new(),
+                unresolved_calls: Vec::new(),
+            }],
+        );
+
+        let path = shortest_path(&g, "A", "B", 6).expect("path found");
+        assert!(path.paths_evaluated >= 2);
+        assert!((path.weakest_hop_score - 1.0).abs() < 1e-9);
+        assert_eq!(path.hops.len(), 3);
+    }
+
+    #[test]
+    fn explain_concept_includes_attached_memories() {
+        let nodes = vec![mk_node("auth::Login", "Login", "src/auth.rs")];
+        let g = build_graph(
+            "demo",
+            &[ExtractedUnit {
+                source_file: "src/auth.rs".to_string(),
+                content_sha256: "a".to_string(),
+                language: "rust".to_string(),
+                tier: "ast".to_string(),
+                nodes,
+                edges: Vec::new(),
+                hyperedges: Vec::new(),
+                unresolved_calls: Vec::new(),
+            }],
+        );
+        let explained = explain_concept(&g, "Login", &["ADR: OAuth2 PKCE required".to_string()]);
+        assert_eq!(
+            explained.get("found").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let mems = explained
+            .get("attached_memories")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(mems.len(), 1);
+    }
+
+    #[test]
+    fn per_term_seed_guarantee_and_budget_packing() {
+        let mut nodes = Vec::new();
+        for i in 0..8 {
+            nodes.push(mk_node(
+                &format!("auth::auth_handler_{i}"),
+                &format!("auth_handler_{i}"),
+                "src/auth.rs",
+            ));
+        }
+        nodes.push(mk_node(
+            "billing::invoice_ledger",
+            "invoice_ledger",
+            "src/billing.rs",
+        ));
+        let g = build_graph(
+            "budget",
+            &[ExtractedUnit {
+                source_file: "src/lib.rs".to_string(),
+                content_sha256: "b".to_string(),
+                language: "rust".to_string(),
+                tier: "ast".to_string(),
+                nodes,
+                edges: Vec::new(),
+                hyperedges: Vec::new(),
+                unresolved_calls: Vec::new(),
+            }],
+        );
+
+        // Even with max_nodes=4, BOTH "auth" and "invoice" terms must get guaranteed seeds!
+        let res = query_subgraph(&g, "auth invoice", 4, 5000, false);
+        let seeds: HashSet<&str> = res
+            .seed_ids
+            .iter()
+            .map(|&id| g.nodes[id as usize].canonical_id.as_str())
+            .collect();
+        assert!(seeds.contains("billing::invoice_ledger"));
+        assert!(seeds.iter().any(|s| s.starts_with("auth::")));
+
+        // Tight char budget truncates gracefully while keeping top seed protected.
+        let tight = query_subgraph(&g, "auth invoice", 10, 120, false);
+        assert!(!tight.node_ids.is_empty());
+        assert!(tight.truncated);
+    }
+}

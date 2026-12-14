@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.IronAdamant/atlas",
+  "title": "Atlas",
+  "description": "Zero-dependency multi-modal and cross-repo knowledge graph compiler with SCIP, Leiden, and exports.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/IronAdamant/Atlas",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@iron_adamant/atlas",
+      "version": "0.1.0",
+      "runtimeHint": "npx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Start the stdio MCP server. Same process as atlas-mcp."
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
