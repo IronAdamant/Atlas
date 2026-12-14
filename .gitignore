@@ -3,3 +3,7 @@
 *.tmp
 graphify-out/
 .atlas/
+npm/*/atlas
+npm/*/atlas.exe
+npm/*/atlas-mcp
+npm/*/atlas-mcp.exe

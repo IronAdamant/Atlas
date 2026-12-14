@@ -1,0 +1,28 @@
+{
+  "name": "@iron_adamant/atlas",
+  "version": "0.1.0",
+  "description": "Launcher for the Atlas binaries: zero-dependency multi-modal and cross-repo knowledge graph engine. The Rust build has no npm dependencies.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IronAdamant/Atlas.git"
+  },
+  "mcpName": "io.github.IronAdamant/atlas",
+  "bin": {
+    "atlas": "bin/atlas.js",
+    "atlas-mcp": "bin/atlas-mcp.js"
+  },
+  "files": [
+    "bin"
+  ],
+  "optionalDependencies": {
+    "@iron_adamant/atlas-linux-x64": "0.1.0",
+    "@iron_adamant/atlas-linux-arm64": "0.1.0",
+    "@iron_adamant/atlas-darwin-x64": "0.1.0",
+    "@iron_adamant/atlas-darwin-arm64": "0.1.0",
+    "@iron_adamant/atlas-windows-x64": "0.1.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
