@@ -1615,9 +1615,13 @@ fn adversarial_weird_filenames_malformed_inputs_and_real_pdf_extraction() {
     fs::create_dir_all(root.join("docs")).unwrap();
     fs::create_dir_all(root.join("scripts")).unwrap();
 
-    // 1. Weird filenames (spaces, XML chars, quotes, Unicode) + APFS-like distinct labels
+    // 1. Weird filenames (spaces, XML chars on Unix, brackets/quotes/Unicode everywhere)
+    #[cfg(unix)]
+    let weird_filename = "src/weird name & <tag>'quote'.rs";
+    #[cfg(not(unix))]
+    let weird_filename = "src/weird name & [tag]'quote'.rs";
     fs::write(
-        root.join("src/weird name & <tag>'quote'.rs"),
+        root.join(weird_filename),
         "pub struct WeirdHandler {}\npub fn handle_weird() { WeirdHandler {}; }\n",
     )
     .unwrap();
