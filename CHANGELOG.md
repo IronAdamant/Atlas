@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 (2026-12-15)
+
+### Windows Adversarial Hardening Fixes
+- **`src/detect.rs`, `src/extract_structured.rs` & `src/export_formats.rs` (Windows path confinement, NTFS junctions & device stems):** Hardened corpus discovery, live section reading, and exports against Windows path traversal, NTFS junctions, and reserved device names (`CON`, `NUL`, `AUX`, `PRN`, `COM*`, `LPT*`).
+- **`src/mcp.rs`, `src/prs.rs` & `src/semantic.rs` (fast repo root & env forwarding):** Improved Windows repository root resolution and cleared-environment forwarding for optional OS tools.
+- **`src/cli.rs` (Contract 1 `ready --json`):** Hardened `atlas ready --json` contract parity on Windows.
+
 ## 0.1.0 (2026-12-14)
 
 Initial clean-room, zero-dependency, pure-`std` Rust release (`rust-version = "1.83"`, `#![forbid(unsafe_code)]`, `Cargo.lock == 1` package, `GRAPH_SCHEMA_VERSION = 1`, embedded `Velum` core stamp `4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae`).
