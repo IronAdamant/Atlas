@@ -961,13 +961,34 @@ impl SemanticTransport for LiveTransport {
                 })
             }
             LlmBackend::ClaudeCli => {
+                let mut env_owned: Vec<(String, String)> = Vec::new();
+                for key in [
+                    "ANTHROPIC_API_KEY",
+                    "HOME",
+                    "XDG_CONFIG_HOME",
+                    "USERPROFILE",
+                    "APPDATA",
+                    "LOCALAPPDATA",
+                    "TEMP",
+                    "TMP",
+                    "COMSPEC",
+                    "PATHEXT",
+                ] {
+                    if let Ok(val) = std::env::var(key) {
+                        env_owned.push((key.to_string(), val));
+                    }
+                }
+                let env_refs: Vec<(&str, &str)> = env_owned
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
                 let out = run_with_deadline(
                     "claude",
                     &["--print", "--output-format", "text"],
                     Some(prompt.as_bytes()),
                     timeout,
                     2 * 1024 * 1024,
-                    &[],
+                    &env_refs,
                 )
                 .map_err(|e| format!("claude-cli error: {e}"))?;
                 if out.exit_code != 0 || out.timed_out {

@@ -193,8 +193,36 @@ pub fn build_ready_json(repo_root: &Path) -> JsonValue {
         .filter(|&v| v > 0)
         .or(staleness.built_at_ms);
 
+    let (c1_state, c1_fix) = if !staleness.graph_exists {
+        ("missing", Some("atlas build .".to_string()))
+    } else if staleness.stale {
+        ("stale", Some("atlas refresh --if-stale".to_string()))
+    } else {
+        ("ready", None)
+    };
+    let c1_summary = if let Some(ref g) = loaded_graph {
+        format!(
+            "{} ({} nodes, {} edges, {} communities)",
+            staleness.reason,
+            g.node_count(),
+            g.edge_count(),
+            g.communities.len()
+        )
+    } else {
+        staleness.reason.clone()
+    };
+
     JsonValue::object(vec![
         ("ready", JsonValue::Bool(staleness.graph_exists)),
+        ("state", JsonValue::Str(c1_state.to_string())),
+        ("summary", JsonValue::Str(c1_summary)),
+        (
+            "fix",
+            match c1_fix {
+                Some(f) => JsonValue::Str(f),
+                None => JsonValue::Null,
+            },
+        ),
         (
             "version",
             JsonValue::Str(env!("CARGO_PKG_VERSION").to_string()),
@@ -889,7 +917,7 @@ fn cmd_ready(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(default_repo);
     let json = build_ready_json(&repo);
     if has_flag(args, "--json") {
-        println!("{}", json.to_json_pretty());
+        println!("{}", json.to_json_string());
     } else {
         let ready = json
             .get("ready")

@@ -1029,17 +1029,56 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 };
                 let out_dir = match args.get("out_dir").and_then(JsonValue::as_str) {
                     Some(rel) if !rel.trim().is_empty() => {
-                        let p = Path::new(rel.trim());
-                        if p.is_absolute()
-                            || p.components()
-                                .any(|c| matches!(c, std::path::Component::ParentDir))
+                        let trimmed = rel.trim();
+                        if trimmed.contains('\0')
+                            || trimmed.starts_with('/')
+                            || trimmed.starts_with('\\')
+                            || trimmed.contains(':')
                         {
                             return ToolResult::err(
                                 ErrorClass::PolicyDenied,
                                 "out_dir must be a relative path confined inside project_dir",
                             );
                         }
-                        root.join(p)
+                        let p = Path::new(trimmed);
+                        if p.is_absolute()
+                            || p.components().any(|c| {
+                                !matches!(
+                                    c,
+                                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                                )
+                            })
+                        {
+                            return ToolResult::err(
+                                ErrorClass::PolicyDenied,
+                                "out_dir must be a relative path confined inside project_dir",
+                            );
+                        }
+                        let canon_root =
+                            std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                        let mut cur = canon_root.clone();
+                        for comp in p.components() {
+                            if let std::path::Component::Normal(seg) = comp {
+                                cur.push(seg);
+                                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                                    if crate::detect::is_symlink_or_reparse(&meta) {
+                                        return ToolResult::err(
+                                            ErrorClass::PolicyDenied,
+                                            "out_dir cannot traverse symlinks or junctions",
+                                        );
+                                    }
+                                    if let Ok(canon_cur) = std::fs::canonicalize(&cur) {
+                                        if !canon_cur.starts_with(&canon_root) {
+                                            return ToolResult::err(
+                                                ErrorClass::PolicyDenied,
+                                                "out_dir escapes project_dir",
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cur
                     }
                     _ => root.join(DEFAULT_ATLAS_DIR).join("exports"),
                 };

@@ -312,9 +312,20 @@ pub fn fetch_open_prs(repo_root: &Path, limit: usize) -> (Vec<PrFiles>, ToolLedg
         "number,title,author,headRefName,baseRefName,files",
     ];
 
-    // Forward minimal GitHub auth env vars if present so cleared-env `gh` can authenticate.
+    // Forward minimal GitHub auth/config env vars (Unix & Windows) so cleared-env `gh` can authenticate.
     let mut env_owned: Vec<(String, String)> = Vec::new();
-    for key in ["GH_TOKEN", "GITHUB_TOKEN", "HOME", "XDG_CONFIG_HOME"] {
+    for key in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_CONFIG_DIR",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+    ] {
         if let Ok(val) = std::env::var(key) {
             env_owned.push((key.to_string(), val));
         }

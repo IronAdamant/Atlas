@@ -110,6 +110,34 @@ pub fn assign_case_safe_stems(items: &[(String, String)]) -> BTreeMap<String, St
 }
 
 /// Normalizes a label into a safe lowercase ASCII filename slug (<= 56 chars).
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    matches!(
+        stem,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 pub fn slugify_stem(label: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -128,6 +156,8 @@ pub fn slugify_stem(label: &str) -> String {
     let trimmed = out.trim_matches('-');
     if trimmed.is_empty() {
         "item".to_string()
+    } else if is_windows_reserved_device_name(trimmed) {
+        format!("{trimmed}-item")
     } else {
         trimmed.to_string()
     }

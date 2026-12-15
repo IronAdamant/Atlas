@@ -378,9 +378,8 @@ pub fn get_section(root: &Path, rel_file: &str, heading: &str) -> Result<String,
     if rel_file.starts_with('/') || rel_file.starts_with('\\') {
         return Err(format!("absolute path rejected: {rel_file}"));
     }
-    let bytes = rel_file.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' {
-        return Err(format!("drive-prefixed path rejected: {rel_file}"));
+    if rel_file.contains(':') {
+        return Err(format!("drive-prefixed or ADS path rejected: {rel_file}"));
     }
 
     let rel_path = Path::new(rel_file);
@@ -403,7 +402,7 @@ pub fn get_section(root: &Path, rel_file: &str, heading: &str) -> Result<String,
             cur.push(seg);
             let meta = fs::symlink_metadata(&cur)
                 .map_err(|e| format!("path not accessible '{}': {e}", rel_file))?;
-            if meta.file_type().is_symlink() {
+            if crate::detect::is_symlink_or_reparse(&meta) {
                 return Err(format!("symlink access rejected: {rel_file}"));
             }
         }

@@ -76,11 +76,30 @@ const BLOCKED_EXACT_NAMES: &[&str] = &[
     "id_dsa",
 ];
 
+/// Returns `true` if `meta` is a symlink or (on Windows) an NTFS reparse point
+/// such as a directory junction (`FILE_ATTRIBUTE_REPARSE_POINT`).
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & 0x0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Resolves the canonical root repository directory for `path`.
 ///
-/// When `path` is inside a linked git worktree (`git worktree add`), uses
-/// `git rev-parse --git-common-dir` (with a `.git` file fallback when `git` is
-/// unavailable) so worktrees always query the root repository's canonical graph.
+/// When `path` is inside a linked git worktree (`git worktree add`), resolves
+/// the root repository so worktrees always query the root repository's canonical graph.
+/// Uses the zero-subprocess `.git` walk first (critical on Windows where spawning
+/// `git.exe` costs >50ms), falling back to `git rev-parse --git-common-dir` when
+/// `GIT_DIR`/`GIT_COMMON_DIR` are set or no `.git` entry was found.
 pub fn resolve_root_repo(path: &Path) -> PathBuf {
     let probe_dir = if path.is_file() {
         path.parent().unwrap_or(path)
@@ -88,12 +107,23 @@ pub fn resolve_root_repo(path: &Path) -> PathBuf {
         path
     };
 
+    let has_git_env_override =
+        std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_COMMON_DIR").is_some();
+
+    if !has_git_env_override {
+        if let Some(root) = resolve_via_dot_git_walk(probe_dir) {
+            return root;
+        }
+    }
+
     if let Some(root) = resolve_via_git_common_dir(probe_dir) {
         return root;
     }
 
-    if let Some(root) = resolve_via_dot_git_walk(probe_dir) {
-        return root;
+    if has_git_env_override {
+        if let Some(root) = resolve_via_dot_git_walk(probe_dir) {
+            return root;
+        }
     }
 
     fs::canonicalize(probe_dir).unwrap_or_else(|_| probe_dir.to_path_buf())
@@ -735,12 +765,12 @@ fn walk_dir(
             Err(_) => continue,
         };
 
-        let is_symlink = sym_meta.file_type().is_symlink();
+        let is_symlink = is_symlink_or_reparse(&sym_meta);
         let (target_path, target_meta) = if is_symlink {
             let Ok(canon_target) = fs::canonicalize(&path) else {
                 continue;
             };
-            // Symlink escape guard: target MUST stay inside canonical root.
+            // Symlink/junction escape guard: target MUST stay inside canonical root.
             if !canon_target.starts_with(canon_root) {
                 continue;
             }
@@ -771,7 +801,12 @@ fn walk_dir(
             if is_linked_worktree_dir(&target_path) {
                 continue;
             }
-            let canon_sub = fs::canonicalize(&target_path).unwrap_or(target_path);
+            let Ok(canon_sub) = fs::canonicalize(&target_path) else {
+                continue;
+            };
+            if !canon_sub.starts_with(canon_root) {
+                continue;
+            }
             if !visited_dirs.insert(canon_sub.clone()) {
                 continue;
             }
