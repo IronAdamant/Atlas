@@ -25,8 +25,8 @@ use crate::global::{
 };
 use crate::hooks::{
     build_and_save_repo, check_staleness, hooks_status, install_hooks, load_existing_graph,
-    refresh_if_stale, uninstall_hooks, BuildOptions, RefreshOptions, ATLAS_BIN_NAME,
-    DEFAULT_ATLAS_DIR,
+    refresh_if_stale, resolve_atlas_dir, uninstall_hooks, BuildOptions, RefreshOptions,
+    ATLAS_BIN_NAME,
 };
 use crate::impact::{cross_impact, diff_impact};
 use crate::mcp::{is_mem_harness_mode, run_mcp_server};
@@ -74,7 +74,7 @@ pub fn run_export_format(
             "report" => {
                 let surprises = find_surprising_connections(graph, 20);
                 let questions = generate_questions(graph, 15);
-                let bin_path = repo_root.join(DEFAULT_ATLAS_DIR).join(ATLAS_BIN_NAME);
+                let bin_path = resolve_atlas_dir(repo_root).join(ATLAS_BIN_NAME);
                 let stale = check_staleness(repo_root, &bin_path);
                 let path = out_dir.join("GRAPH_REPORT.md");
                 write_graph_report(
@@ -159,7 +159,7 @@ pub fn run_export_format(
 /// `built_at_ms`, `head_moved_at_ms`, and external `tool_ledger`.
 pub fn build_ready_json(repo_root: &Path) -> JsonValue {
     let canonical = resolve_root_repo(repo_root);
-    let atlas_dir = canonical.join(DEFAULT_ATLAS_DIR);
+    let atlas_dir = resolve_atlas_dir(&canonical);
     let bin_path = atlas_dir.join(ATLAS_BIN_NAME);
     let staleness = check_staleness(&canonical, &bin_path);
     let hooks = hooks_status(&canonical);
@@ -231,6 +231,10 @@ pub fn build_ready_json(repo_root: &Path) -> JsonValue {
             "repo_root",
             JsonValue::Str(canonical.to_string_lossy().into_owned()),
         ),
+        (
+            "atlas_dir",
+            JsonValue::Str(atlas_dir.to_string_lossy().into_owned()),
+        ),
         ("stale", JsonValue::Bool(staleness.stale)),
         ("staleness_reason", JsonValue::Str(staleness.reason)),
         (
@@ -300,7 +304,7 @@ fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
 
 fn load_repo_graph(repo: &Path) -> Result<(PathBuf, AtlasGraph), String> {
     let canonical = resolve_root_repo(repo);
-    let graph = load_existing_graph(&canonical.join(DEFAULT_ATLAS_DIR))?;
+    let graph = load_existing_graph(&resolve_atlas_dir(&canonical))?;
     Ok((canonical, graph))
 }
 
@@ -389,7 +393,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let canonical = resolve_root_repo(&repo);
     let out_dir = flag_value(args, "--out")
         .map(PathBuf::from)
-        .unwrap_or_else(|| canonical.join(DEFAULT_ATLAS_DIR));
+        .unwrap_or_else(|| resolve_atlas_dir(&canonical));
     let max_files = flag_value(args, "--max-files")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(10_000);
@@ -426,7 +430,7 @@ fn cmd_refresh(args: &[String]) -> Result<(), String> {
     let canonical = resolve_root_repo(&repo);
     let out_dir = flag_value(args, "--out")
         .map(PathBuf::from)
-        .unwrap_or_else(|| canonical.join(DEFAULT_ATLAS_DIR));
+        .unwrap_or_else(|| resolve_atlas_dir(&canonical));
     let opts = RefreshOptions {
         if_stale: has_flag(args, "--if-stale"),
         low_priority: has_flag(args, "--low-priority"),
@@ -821,7 +825,7 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
     let (canonical, graph) = load_repo_graph(&repo)?;
     let out_dir = flag_value(args, "--out")
         .map(PathBuf::from)
-        .unwrap_or_else(|| canonical.join(DEFAULT_ATLAS_DIR).join("exports"));
+        .unwrap_or_else(|| resolve_atlas_dir(&canonical).join("exports"));
     let written = run_export_format(&graph, &canonical, &out_dir, &format)?;
     if has_flag(args, "--json") {
         let payload = JsonValue::object(vec![
@@ -892,7 +896,7 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
     let canonical = resolve_root_repo(&repo);
     let out_dir = flag_value(args, "--out")
         .map(PathBuf::from)
-        .unwrap_or_else(|| canonical.join(DEFAULT_ATLAS_DIR));
+        .unwrap_or_else(|| resolve_atlas_dir(&canonical));
     let cfg = WatchConfig {
         debounce_ms: flag_value(args, "--debounce-ms")
             .and_then(|s| s.parse::<u64>().ok())

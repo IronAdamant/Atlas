@@ -695,6 +695,11 @@ pub fn detect_corpus(root: &Path, max_files: usize) -> Result<Vec<DetectedFile>,
 
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     visited_dirs.insert(canon_root.clone());
+    if let Ok(canon_atlas) = fs::canonicalize(crate::hooks::resolve_atlas_dir(&canon_root)) {
+        if canon_atlas != canon_root && canon_atlas.starts_with(&canon_root) {
+            visited_dirs.insert(canon_atlas);
+        }
+    }
 
     let mut files: Vec<DetectedFile> = Vec::new();
     walk_dir(

@@ -19,7 +19,7 @@ use crate::export_report::render_graph_report;
 use crate::extract_structured::get_section;
 use crate::global::{default_global_graph_paths, global_query, load_global_graph};
 use crate::hooks::{
-    check_staleness, load_existing_graph, ATLAS_BIN_NAME, ATLAS_JSON_NAME, DEFAULT_ATLAS_DIR,
+    check_staleness, load_existing_graph, resolve_atlas_dir, ATLAS_BIN_NAME, ATLAS_JSON_NAME,
 };
 use crate::impact::{cross_impact, diff_impact, diff_impact_for_files};
 use crate::prs::{analyze_pr_conflicts, analyze_repo_prs, PrFiles};
@@ -114,6 +114,7 @@ pub fn validate_zero_overlap(tools: &[ToolSpec]) -> Result<(), String> {
 
 struct CachedGraphEntry {
     root: PathBuf,
+    atlas_dir: PathBuf,
     mtime: Option<SystemTime>,
     preloaded: bool,
     graph: Arc<AtlasGraph>,
@@ -142,10 +143,14 @@ impl LruGraphCache {
     }
 
     fn get_or_load(&mut self, canonical_root: &Path) -> Result<Arc<AtlasGraph>, String> {
-        let atlas_dir = canonical_root.join(DEFAULT_ATLAS_DIR);
+        let atlas_dir = resolve_atlas_dir(canonical_root);
         let cur_mtime = Self::artifact_mtime(&atlas_dir);
 
-        if let Some(pos) = self.entries.iter().position(|e| e.root == canonical_root) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.root == canonical_root && e.atlas_dir == atlas_dir)
+        {
             let valid = (self.entries[pos].mtime == cur_mtime && cur_mtime.is_some())
                 || (self.entries[pos].preloaded && cur_mtime.is_none());
             if valid {
@@ -164,6 +169,7 @@ impl LruGraphCache {
         }
         self.entries.push_back(CachedGraphEntry {
             root: canonical_root.to_path_buf(),
+            atlas_dir,
             mtime: cur_mtime,
             preloaded: false,
             graph: Arc::clone(&arc),
@@ -172,15 +178,21 @@ impl LruGraphCache {
     }
 
     fn insert_preloaded(&mut self, canonical_root: PathBuf, graph: AtlasGraph) {
-        if let Some(pos) = self.entries.iter().position(|e| e.root == canonical_root) {
+        let atlas_dir = resolve_atlas_dir(&canonical_root);
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.root == canonical_root && e.atlas_dir == atlas_dir)
+        {
             self.entries.remove(pos);
         }
         if self.entries.len() >= self.capacity {
             self.entries.pop_front();
         }
-        let mtime = Self::artifact_mtime(&canonical_root.join(DEFAULT_ATLAS_DIR));
+        let mtime = Self::artifact_mtime(&atlas_dir);
         self.entries.push_back(CachedGraphEntry {
             root: canonical_root,
+            atlas_dir,
             mtime,
             preloaded: true,
             graph: Arc::new(graph),
@@ -242,7 +254,7 @@ impl AtlasMcpHandler {
     }
 
     fn stats_json(&self, root: &Path, graph: &AtlasGraph) -> JsonValue {
-        let bin_path = root.join(DEFAULT_ATLAS_DIR).join(ATLAS_BIN_NAME);
+        let bin_path = resolve_atlas_dir(root).join(ATLAS_BIN_NAME);
         let staleness = check_staleness(root, &bin_path);
         let god_count = graph.nodes.iter().filter(|n| n.is_god_node).count();
         let mut by_lang: BTreeMap<String, i64> = BTreeMap::new();
@@ -636,7 +648,7 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 input_schema: schema_obj(
                     vec![
                         ("format", prop("string", "Export format: report|html|gfy1|callflow|tree|wiki|obsidian|canvas|graphml|svg|cypher|all.")),
-                        ("out_dir", prop("string", "Optional relative output directory inside the repository (default .atlas/exports).")),
+                        ("out_dir", prop("string", "Optional relative output directory inside the repository (default .atlas/exports, or $ATLAS_DIR/exports when ATLAS_DIR is set).")),
                         ("project_dir", prop("string", "Optional repository path.")),
                     ],
                     &["format"],
@@ -1080,7 +1092,7 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                         }
                         cur
                     }
-                    _ => root.join(DEFAULT_ATLAS_DIR).join("exports"),
+                    _ => resolve_atlas_dir(&root).join("exports"),
                 };
                 match self.load_graph_for_root(&root) {
                     Ok(g) => match run_export_format(&g, &root, &out_dir, format) {
@@ -1173,10 +1185,7 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             "atlas://report" => {
                 let surprises = find_surprising_connections(&g, 20);
                 let questions = generate_questions(&g, 15);
-                let bin = self
-                    .default_root
-                    .join(DEFAULT_ATLAS_DIR)
-                    .join(ATLAS_BIN_NAME);
+                let bin = resolve_atlas_dir(&self.default_root).join(ATLAS_BIN_NAME);
                 let stale = check_staleness(&self.default_root, &bin);
                 render_graph_report(&g, &surprises, &questions, None, Some(&stale.reason))
             }

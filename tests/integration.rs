@@ -1102,3 +1102,188 @@ fn gfy1_auto_activates_above_5000_nodes_with_zero_cdn() {
     assert!(!html.contains("https://"));
     assert!(!html.contains("http://"));
 }
+
+#[test]
+fn atlas_dir_env_externalizes_build_ready_query_and_mcp_with_zero_repo_pollution() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let repo = TempDirGuard::new("atlas-dir-repo");
+    let ext = TempDirGuard::new("atlas-dir-ext");
+    let explicit_out = TempDirGuard::new("atlas-dir-explicit");
+    create_multimodal_fixture_repo(&repo.path);
+
+    let git_logs = repo.path.join(".git").join("logs");
+    fs::create_dir_all(&git_logs).expect("mkdir .git/logs");
+    fs::write(git_logs.join("HEAD"), "0000000 1111111 init\n").expect("write logs/HEAD");
+
+    let atlas_bin = env!("CARGO_BIN_EXE_atlas");
+    let atlas_mcp_bin = env!("CARGO_BIN_EXE_atlas-mcp");
+
+    // 1. `atlas build` with `ATLAS_DIR` writes exclusively to external temp dir, zero `.atlas/` in repo.
+    let build_out = Command::new(atlas_bin)
+        .arg("build")
+        .arg(&repo.path)
+        .arg("--json")
+        .env("ATLAS_DIR", &ext.path)
+        .output()
+        .expect("run atlas build");
+    assert!(
+        build_out.status.success(),
+        "atlas build failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_json =
+        JsonValue::parse(&String::from_utf8_lossy(&build_out.stdout)).expect("parse build JSON");
+    assert_eq!(
+        build_json.get("out_dir").and_then(JsonValue::as_str),
+        Some(ext.path.to_string_lossy().as_ref())
+    );
+    assert!(ext.path.join(ATLAS_BIN_NAME).exists());
+    assert!(ext.path.join("graph.json").exists());
+    assert!(
+        !repo.path.join(DEFAULT_ATLAS_DIR).exists(),
+        "ATLAS_DIR build must not create .atlas inside repo"
+    );
+
+    // 2. `atlas ready --json` reads from `ATLAS_DIR` and reports ready/fresh with zero `.atlas/` in repo.
+    let ready_out = Command::new(atlas_bin)
+        .arg("ready")
+        .arg("--repo")
+        .arg(&repo.path)
+        .arg("--json")
+        .env("ATLAS_DIR", &ext.path)
+        .output()
+        .expect("run atlas ready");
+    assert!(
+        ready_out.status.success(),
+        "atlas ready failed: {}",
+        String::from_utf8_lossy(&ready_out.stderr)
+    );
+    let ready_json =
+        JsonValue::parse(&String::from_utf8_lossy(&ready_out.stdout)).expect("parse ready JSON");
+    assert_eq!(
+        ready_json.get("ready").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        ready_json.get("stale").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        ready_json.get("state").and_then(JsonValue::as_str),
+        Some("ready")
+    );
+    assert_eq!(
+        ready_json.get("atlas_dir").and_then(JsonValue::as_str),
+        Some(ext.path.to_string_lossy().as_ref())
+    );
+    assert!(
+        !repo.path.join(DEFAULT_ATLAS_DIR).exists(),
+        "ATLAS_DIR ready must not create .atlas inside repo"
+    );
+
+    // 3. `atlas query` resolves graph from `ATLAS_DIR`.
+    let query_out = Command::new(atlas_bin)
+        .arg("query")
+        .arg("Ledger")
+        .arg("--repo")
+        .arg(&repo.path)
+        .env("ATLAS_DIR", &ext.path)
+        .output()
+        .expect("run atlas query");
+    assert!(
+        query_out.status.success(),
+        "atlas query failed: {}",
+        String::from_utf8_lossy(&query_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&query_out.stdout).contains("nodes"));
+
+    // 4. Explicit `--out` still takes precedence over `ATLAS_DIR`.
+    let override_out = Command::new(atlas_bin)
+        .arg("build")
+        .arg(&repo.path)
+        .arg("--out")
+        .arg(&explicit_out.path)
+        .arg("--json")
+        .env("ATLAS_DIR", &ext.path)
+        .output()
+        .expect("run atlas build --out");
+    assert!(override_out.status.success());
+    assert!(explicit_out.path.join(ATLAS_BIN_NAME).exists());
+
+    // 5. `atlas-mcp` serves stats, default export under `ATLAS_DIR/exports`, blocks explicit
+    //    `out_dir` traversal, and serves `atlas://report` without touching `repo/.atlas`.
+    let mut mcp_child = Command::new(atlas_mcp_bin)
+        .arg("--repo")
+        .arg(&repo.path)
+        .env("ATLAS_DIR", &ext.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-mcp");
+    {
+        let stdin = mcp_child.stdin.as_mut().expect("mcp stdin");
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"atlas_graph_stats","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"atlas_export","arguments":{{"format":"svg"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"atlas_export","arguments":{{"format":"svg","out_dir":"../escape"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{{"uri":"atlas://report"}}}}"#
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp_child.wait_with_output().expect("wait atlas-mcp");
+    assert!(
+        mcp_out.status.success(),
+        "atlas-mcp failed: {}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&mcp_out.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected 4 JSON-RPC responses, got: {stdout}"
+    );
+    assert!(
+        lines[0].contains("<stored-data>") && lines[0].contains("node_count"),
+        "stats response failed: {}",
+        lines[0]
+    );
+    assert!(
+        !lines[1].contains("\"isError\":true")
+            && ext.path.join("exports").join("graph.svg").exists(),
+        "default atlas_export must write into ATLAS_DIR/exports: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("\"isError\":true") || lines[2].contains("-32003"),
+        "explicit out_dir traversal must still be rejected: {}",
+        lines[2]
+    );
+    assert!(
+        lines[3].contains("<stored-data>")
+            && lines[3].contains("Atlas Architecture Report")
+            && lines[3].contains("graph is up to date with HEAD"),
+        "atlas://report resource must reflect fresh ATLAS_DIR graph: {}",
+        lines[3]
+    );
+    assert!(
+        !repo.path.join(DEFAULT_ATLAS_DIR).exists(),
+        "repo must remain completely free of .atlas/ after CLI and MCP calls"
+    );
+}

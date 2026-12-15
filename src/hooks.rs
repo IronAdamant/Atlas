@@ -21,10 +21,49 @@ use crate::velum::os_tools::run_with_deadline;
 
 /// Default output directory inside a repository.
 pub const DEFAULT_ATLAS_DIR: &str = ".atlas";
+/// Environment variable overriding the per-repository Atlas store directory.
+pub const ATLAS_DIR_ENV: &str = "ATLAS_DIR";
 /// Canonical binary CSR graph filename.
 pub const ATLAS_BIN_NAME: &str = "atlas.bin";
 /// Canonical reproducible JSON graph filename.
 pub const ATLAS_JSON_NAME: &str = "graph.json";
+
+/// Resolves the Atlas store directory for `canonical_root`.
+///
+/// Checks `ATLAS_DIR`: when set and non-empty, an absolute path is returned directly
+/// and a relative path is joined onto `canonical_root`. Falls back to
+/// `canonical_root.join(DEFAULT_ATLAS_DIR)` when unset or empty.
+pub fn resolve_atlas_dir(canonical_root: &Path) -> PathBuf {
+    resolve_atlas_dir_with_override(canonical_root, std::env::var_os(ATLAS_DIR_ENV).as_deref())
+}
+
+fn resolve_atlas_dir_with_override(
+    canonical_root: &Path,
+    env_override: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(raw) = env_override {
+        let resolved = match raw.to_str() {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            }
+            None if !raw.is_empty() => Some(PathBuf::from(raw)),
+            None => None,
+        };
+        if let Some(path) = resolved {
+            return if path.is_absolute() {
+                path
+            } else {
+                canonical_root.join(path)
+            };
+        }
+    }
+    canonical_root.join(DEFAULT_ATLAS_DIR)
+}
 /// Strictly the 4 deterministic Git hooks managed by Atlas (ZERO heuristic PreToolUse hooks).
 pub const MANAGED_HOOK_NAMES: &[&str] =
     &["post-commit", "post-checkout", "post-merge", "post-rewrite"];
@@ -901,5 +940,31 @@ mod tests {
         assert!(!after.merge_driver_installed);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_atlas_dir_handles_unset_empty_relative_and_absolute() {
+        let root = std::env::temp_dir().join("atlas-resolve-root");
+        assert_eq!(
+            resolve_atlas_dir_with_override(&root, None),
+            root.join(DEFAULT_ATLAS_DIR)
+        );
+        assert_eq!(
+            resolve_atlas_dir_with_override(&root, Some(std::ffi::OsStr::new(""))),
+            root.join(DEFAULT_ATLAS_DIR)
+        );
+        assert_eq!(
+            resolve_atlas_dir_with_override(&root, Some(std::ffi::OsStr::new("   "))),
+            root.join(DEFAULT_ATLAS_DIR)
+        );
+        assert_eq!(
+            resolve_atlas_dir_with_override(&root, Some(std::ffi::OsStr::new("custom/store"))),
+            root.join("custom/store")
+        );
+        let abs = std::env::temp_dir().join("atlas-external-store");
+        assert_eq!(
+            resolve_atlas_dir_with_override(&root, Some(abs.as_os_str())),
+            abs
+        );
     }
 }
