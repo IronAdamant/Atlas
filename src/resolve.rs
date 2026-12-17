@@ -31,6 +31,10 @@ pub struct SymbolIndex {
     pub cobol_copybooks: BTreeMap<String, String>,
     /// `(language, owner_label) -> (method_label -> method_canonical_id)`
     pub methods_by_owner: BTreeMap<(String, String), BTreeMap<String, String>>,
+    /// All methods per `(language, owner_label) -> (method_label -> Vec<SymbolRef>)` for disambiguated call resolution.
+    pub methods_by_owner_all: BTreeMap<(String, String), BTreeMap<String, Vec<SymbolRef>>>,
+    /// `(language, type_label) -> implemented trait/interface labels`
+    pub type_implements: BTreeMap<(String, String), Vec<String>>,
     /// Go structural receiver map: `struct_label -> (method_label -> method_canonical_id)`
     pub go_methods_by_receiver: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -114,10 +118,17 @@ impl SymbolIndex {
 
                 if node.kind == NodeKind::Method {
                     if let Some(owner) = node.metadata.get("owner") {
+                        let key = (canonical_lang(&node.language), owner.clone());
                         idx.methods_by_owner
-                            .entry((canonical_lang(&node.language), owner.clone()))
+                            .entry(key.clone())
                             .or_default()
                             .insert(node.label.clone(), node.canonical_id.clone());
+                        idx.methods_by_owner_all
+                            .entry(key)
+                            .or_default()
+                            .entry(node.label.clone())
+                            .or_default()
+                            .push(sref.clone());
                     }
                     if canonical_lang(&node.language) == "go" {
                         if let Some(recv) = node.metadata.get("receiver") {
@@ -125,6 +136,15 @@ impl SymbolIndex {
                                 .entry(recv.clone())
                                 .or_default()
                                 .insert(node.label.clone(), node.canonical_id.clone());
+                        }
+                    }
+                }
+                if let Some(impl_csv) = node.metadata.get("implements") {
+                    let key = (canonical_lang(&node.language), node.label.clone());
+                    let entry = idx.type_implements.entry(key).or_default();
+                    for tr in impl_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !entry.iter().any(|e| e == tr) {
+                            entry.push(tr.to_string());
                         }
                     }
                 }
@@ -643,21 +663,37 @@ pub fn resolve_all(units: &mut [ExtractedUnit]) {
         let mut still_unresolved = Vec::new();
         let mut new_edges = Vec::new();
         let mut imported_files: HashSet<String> = HashSet::new();
+        let mut imported_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut imported_modules: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-        // First pass: imports so second pass knows imported file scopes
+        // First pass: imports so second pass knows imported file/symbol/module scopes
         let mut deferred = Vec::new();
         for (src, target, rel) in pending {
             if rel == "imports" {
-                if let Some((tgt_id, tgt_file_opt)) = resolve_import(&unit_file, &target, &index) {
-                    if let Some(tf) = tgt_file_opt {
-                        imported_files.insert(tf);
+                if let Some(imp) = resolve_import(&unit_file, &unit_lang, &target, &index) {
+                    if let Some(tf) = imp.tgt_file {
+                        imported_files.insert(tf.clone());
+                        if let Some(mod_alias) = imp.module_alias {
+                            let entry = imported_modules
+                                .entry(mod_alias.to_ascii_lowercase())
+                                .or_default();
+                            if !entry.contains(&tf) {
+                                entry.push(tf);
+                            }
+                        }
+                    }
+                    if let Some((sym_name, sym_id)) = imp.imported_symbol {
+                        let entry = imported_symbols.entry(sym_name).or_default();
+                        if !entry.contains(&sym_id) {
+                            entry.push(sym_id);
+                        }
                     }
                     push_edge_dedup(
                         &mut new_edges,
                         &mut seen_edges,
                         make_resolved_edge(
                             &src,
-                            &tgt_id,
+                            &imp.tgt_id,
                             "imports",
                             Confidence::Extracted,
                             &unit_file,
@@ -783,9 +819,15 @@ pub fn resolve_all(units: &mut [ExtractedUnit]) {
                     }
                 }
                 "calls" => {
-                    if let Some((tgt_id, conf)) =
-                        resolve_call(&target, &unit_lang, &imported_files, &index)
-                    {
+                    if let Some((tgt_id, conf)) = resolve_call(
+                        &target,
+                        &unit_lang,
+                        &unit_file,
+                        &imported_files,
+                        &imported_symbols,
+                        &imported_modules,
+                        &index,
+                    ) {
                         push_edge_dedup(
                             &mut new_edges,
                             &mut seen_edges,
@@ -813,16 +855,82 @@ pub fn resolve_all(units: &mut [ExtractedUnit]) {
     }
 }
 
+struct ResolvedImport {
+    tgt_id: String,
+    tgt_file: Option<String>,
+    imported_symbol: Option<(String, String)>,
+    module_alias: Option<String>,
+}
+
+/// Returns true when `file_path` (e.g. `src/velum/json.rs` or `src/manifest/mod.rs`)
+/// matches module path segments (e.g. `["velum", "json"]` or `["manifest"]`).
+fn file_matches_module_segments(file_path: &str, mod_segs: &[&str]) -> bool {
+    if mod_segs.is_empty() {
+        return false;
+    }
+    let norm = file_path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let last_file = parts[parts.len() - 1];
+    let stem = Path::new(last_file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(last_file);
+
+    // Build effective module path segments for this file (dropping `mod.rs`/`index.*`/`__init__.py`).
+    let mut file_mod: Vec<String> = parts[..parts.len() - 1]
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if !matches!(stem, "mod" | "index" | "__init__") {
+        file_mod.push(stem.to_ascii_lowercase());
+    }
+    if file_mod.len() < mod_segs.len() {
+        return false;
+    }
+    let offset = file_mod.len() - mod_segs.len();
+    mod_segs
+        .iter()
+        .enumerate()
+        .all(|(i, seg)| file_mod[offset + i] == seg.to_ascii_lowercase())
+}
+
+fn find_files_matching_module<'a>(
+    mod_segs: &[&str],
+    index: &'a SymbolIndex,
+) -> Vec<(&'a String, &'a String)> {
+    index
+        .files_by_rel
+        .iter()
+        .filter(|(rel, _)| file_matches_module_segments(rel, mod_segs))
+        .collect()
+}
+
 fn resolve_import(
     from_file: &str,
+    unit_lang: &str,
     raw_target: &str,
     index: &SymbolIndex,
-) -> Option<(String, Option<String>)> {
-    let norm = raw_target.replace('\\', "/");
+) -> Option<ResolvedImport> {
+    let norm = raw_target.replace('\\', "/").trim().to_string();
+    if norm.is_empty() {
+        return None;
+    }
 
     // 1. Direct exact relative path match
     if let Some(fid) = index.files_by_rel.get(&norm) {
-        return Some((fid.clone(), Some(norm)));
+        let alias = Path::new(&norm)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string);
+        return Some(ResolvedImport {
+            tgt_id: fid.clone(),
+            tgt_file: Some(norm),
+            imported_symbol: None,
+            module_alias: alias,
+        });
     }
 
     // 2. Relative `./` or `../` import resolved against `from_file`'s directory
@@ -832,53 +940,172 @@ fn resolve_import(
             .unwrap_or_else(|| Path::new(""));
         let joined = normalize_rel_join(base_dir, &norm);
         if let Some(fid) = index.files_by_rel.get(&joined) {
-            return Some((fid.clone(), Some(joined)));
+            let alias = Path::new(&joined)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string);
+            return Some(ResolvedImport {
+                tgt_id: fid.clone(),
+                tgt_file: Some(joined),
+                imported_symbol: None,
+                module_alias: alias,
+            });
         }
-        // Try appending common extensions
         for ext in [
             ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".go", ".rb", ".sh", ".h", ".hpp",
         ] {
             let cand = format!("{joined}{ext}");
             if let Some(fid) = index.files_by_rel.get(&cand) {
-                return Some((fid.clone(), Some(cand)));
+                let alias = Path::new(&joined)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string);
+                return Some(ResolvedImport {
+                    tgt_id: fid.clone(),
+                    tgt_file: Some(cand),
+                    imported_symbol: None,
+                    module_alias: alias,
+                });
             }
         }
         for idx_file in ["index.ts", "index.js", "mod.rs", "__init__.py"] {
             let cand = format!("{joined}/{idx_file}");
             if let Some(fid) = index.files_by_rel.get(&cand) {
-                return Some((fid.clone(), Some(cand)));
+                let alias = Path::new(&joined)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string);
+                return Some(ResolvedImport {
+                    tgt_id: fid.clone(),
+                    tgt_file: Some(cand),
+                    imported_symbol: None,
+                    module_alias: alias,
+                });
             }
         }
     }
 
-    // 3. Symbol match on last segment (e.g., `crate::crypto::sha256_hex` -> `sha256_hex`)
-    let last_seg = norm
-        .rsplit(["::", "/", "."].as_slice().first().copied().unwrap_or("/"))
-        .next()
-        .unwrap_or(&norm);
-    let tail = norm
-        .rsplit("::")
-        .next()
-        .unwrap_or(&norm)
-        .rsplit('/')
-        .next()
-        .unwrap_or(&norm)
-        .rsplit('.')
-        .next()
-        .unwrap_or(&norm);
-    let _ = last_seg;
+    // 3. Qualified module / symbol path (`crate::manifest::parse`, `crate::a::*`, `pkg.mod.Sym`, `super::foo::bar`)
+    let clean_path = norm.split(" as ").next().unwrap_or(&norm).trim();
+    let explicit_alias = norm
+        .split_once(" as ")
+        .map(|(_, a)| a.trim().to_string())
+        .filter(|a| !a.is_empty());
 
-    if let Some(syms) = index.by_label.get(tail) {
-        if syms.len() == 1 {
-            return Some((
-                syms[0].canonical_id.clone(),
-                Some(syms[0].source_file.clone()),
-            ));
+    let raw_segs: Vec<&str> = if clean_path.contains("::") {
+        clean_path
+            .split("::")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if clean_path.contains('.') && !clean_path.contains('/') {
+        clean_path
+            .split('.')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if clean_path.contains('/') {
+        clean_path
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        vec![clean_path]
+    };
+
+    let mut segs: Vec<&str> = Vec::new();
+    for (idx_s, &seg) in raw_segs.iter().enumerate() {
+        if idx_s == 0 && matches!(seg, "crate" | "self" | "super") {
+            continue;
+        }
+        segs.push(seg);
+    }
+
+    // 3a. Wildcard module import (`crate::foo::*`)
+    if segs.last().copied() == Some("*") && segs.len() >= 2 {
+        let mod_segs = &segs[..segs.len() - 1];
+        let matched = find_files_matching_module(mod_segs, index);
+        if matched.len() == 1 {
+            let (rel, fid) = matched[0];
+            return Some(ResolvedImport {
+                tgt_id: fid.clone(),
+                tgt_file: Some(rel.clone()),
+                imported_symbol: None,
+                module_alias: None,
+            });
         }
     }
 
-    // 4. File stem match (e.g. `mod auth`, `import auth`, `require 'utils'`)
-    let stem_key = Path::new(&norm)
+    // 3b. Qualified symbol import (`crate::manifest::parse` -> file matching `manifest` + symbol `parse`)
+    if segs.len() >= 2 {
+        let sym_name = *segs.last().unwrap();
+        let mod_segs = &segs[..segs.len() - 1];
+        let matched_files = find_files_matching_module(mod_segs, index);
+        if matched_files.len() == 1 {
+            let (rel, fid) = matched_files[0];
+            if let Some(syms) = index.by_label.get(sym_name) {
+                let in_file: Vec<&SymbolRef> = syms
+                    .iter()
+                    .filter(|s| {
+                        s.source_file == *rel
+                            && canonical_lang(&s.language) == unit_lang
+                            && s.kind != NodeKind::Method
+                    })
+                    .collect();
+                if in_file.len() == 1 {
+                    let alias = explicit_alias.unwrap_or_else(|| sym_name.to_string());
+                    return Some(ResolvedImport {
+                        tgt_id: in_file[0].canonical_id.clone(),
+                        tgt_file: Some(rel.clone()),
+                        imported_symbol: Some((alias, in_file[0].canonical_id.clone())),
+                        module_alias: None,
+                    });
+                }
+            }
+            // Could be a module re-export or type; still link to the matched file.
+            return Some(ResolvedImport {
+                tgt_id: fid.clone(),
+                tgt_file: Some(rel.clone()),
+                imported_symbol: None,
+                module_alias: explicit_alias.or_else(|| Some(sym_name.to_string())),
+            });
+        }
+        // Try matching the entire segment list as a module file (`crate::velum::json`)
+        let whole_mod = find_files_matching_module(&segs, index);
+        if whole_mod.len() == 1 {
+            let (rel, fid) = whole_mod[0];
+            let alias = explicit_alias.or_else(|| Some(sym_name.to_string()));
+            return Some(ResolvedImport {
+                tgt_id: fid.clone(),
+                tgt_file: Some(rel.clone()),
+                imported_symbol: None,
+                module_alias: alias,
+            });
+        }
+    }
+
+    let tail = segs.last().copied().unwrap_or(clean_path);
+
+    // 4. Unique symbol match on last segment (same language, non-method)
+    if let Some(syms) = index.by_label.get(tail) {
+        let same: Vec<&SymbolRef> = syms
+            .iter()
+            .filter(|s| canonical_lang(&s.language) == unit_lang && s.kind != NodeKind::Method)
+            .collect();
+        if same.len() == 1 {
+            let alias = explicit_alias.unwrap_or_else(|| tail.to_string());
+            return Some(ResolvedImport {
+                tgt_id: same[0].canonical_id.clone(),
+                tgt_file: Some(same[0].source_file.clone()),
+                imported_symbol: Some((alias, same[0].canonical_id.clone())),
+                module_alias: None,
+            });
+        }
+    }
+
+    // 5. Unique file stem match (e.g. `mod auth`, `import auth`, `require 'utils'`)
+    let stem_key = Path::new(clean_path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(tail)
@@ -887,7 +1114,13 @@ fn resolve_import(
         if files.len() == 1 {
             let fid = &files[0];
             let fpath = fid.strip_prefix("file::").map(str::to_string);
-            return Some((fid.clone(), fpath));
+            let alias = explicit_alias.or_else(|| Some(stem_key));
+            return Some(ResolvedImport {
+                tgt_id: fid.clone(),
+                tgt_file: fpath,
+                imported_symbol: None,
+                module_alias: alias,
+            });
         }
     }
 
@@ -925,13 +1158,14 @@ fn resolve_reference(target: &str, index: &SymbolIndex) -> Option<String> {
     if let Some(fid) = index.files_by_rel.get(&norm_path) {
         return Some(fid.clone());
     }
-    // Exact symbol label match
+    // Exact symbol label match (only when unambiguous — never attach docs to an arbitrary colliding name)
     if let Some(syms) = index.by_label.get(target) {
-        if let Some(best) = syms.iter().find(|s| s.kind.is_code_symbol()) {
-            return Some(best.canonical_id.clone());
+        let code_syms: Vec<&SymbolRef> = syms.iter().filter(|s| s.kind.is_code_symbol()).collect();
+        if code_syms.len() == 1 {
+            return Some(code_syms[0].canonical_id.clone());
         }
-        if let Some(first) = syms.first() {
-            return Some(first.canonical_id.clone());
+        if code_syms.is_empty() && syms.len() == 1 {
+            return Some(syms[0].canonical_id.clone());
         }
     }
     // SQL table match
@@ -953,21 +1187,278 @@ fn resolve_reference(target: &str, index: &SymbolIndex) -> Option<String> {
     None
 }
 
+fn disambiguate_method_candidates(
+    cands: &[SymbolRef],
+    unit_file: &str,
+    imported_files: &HashSet<String>,
+) -> Option<String> {
+    if cands.len() == 1 {
+        return Some(cands[0].canonical_id.clone());
+    }
+    let in_scope: Vec<&SymbolRef> = cands
+        .iter()
+        .filter(|s| s.source_file == unit_file || imported_files.contains(&s.source_file))
+        .collect();
+    if in_scope.len() == 1 {
+        return Some(in_scope[0].canonical_id.clone());
+    }
+    None
+}
+
+fn resolve_method_on_owner(
+    owner: &str,
+    method: &str,
+    unit_lang: &str,
+    unit_file: &str,
+    imported_files: &HashSet<String>,
+    mod_prefix: &[&str],
+    index: &SymbolIndex,
+) -> Option<String> {
+    let key = (unit_lang.to_string(), owner.to_string());
+    if let Some(by_name) = index.methods_by_owner_all.get(&key) {
+        if let Some(cands) = by_name.get(method) {
+            let filtered: Vec<SymbolRef> = if mod_prefix.is_empty() {
+                cands.clone()
+            } else {
+                cands
+                    .iter()
+                    .filter(|s| file_matches_module_segments(&s.source_file, mod_prefix))
+                    .cloned()
+                    .collect()
+            };
+            if let Some(id) = disambiguate_method_candidates(&filtered, unit_file, imported_files) {
+                return Some(id);
+            }
+        }
+    }
+    // Check traits/interfaces explicitly implemented by `owner`.
+    if let Some(traits) = index.type_implements.get(&key) {
+        let mut trait_hits: Vec<SymbolRef> = Vec::new();
+        for tr in traits {
+            if let Some(by_name) = index
+                .methods_by_owner_all
+                .get(&(unit_lang.to_string(), tr.clone()))
+            {
+                if let Some(cands) = by_name.get(method) {
+                    trait_hits.extend(cands.iter().cloned());
+                }
+            }
+        }
+        if let Some(id) = disambiguate_method_candidates(&trait_hits, unit_file, imported_files) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 fn resolve_call(
     callee: &str,
     unit_lang: &str,
+    unit_file: &str,
     imported_files: &HashSet<String>,
+    imported_symbols: &BTreeMap<String, Vec<String>>,
+    imported_modules: &BTreeMap<String, Vec<String>>,
     index: &SymbolIndex,
 ) -> Option<(String, Confidence)> {
+    // 1. Macros and unknown-receiver method calls are NEVER edges to arbitrary symbols.
+    if callee.starts_with("macro:") || callee.starts_with("method:?::") {
+        return None;
+    }
+
+    // 2. Typed receiver method call: `method:Type::method_name`
+    if let Some(rest) = callee.strip_prefix("method:") {
+        let (owner, mname) = rest.split_once("::")?;
+        return resolve_method_on_owner(
+            owner,
+            mname,
+            unit_lang,
+            unit_file,
+            imported_files,
+            &[],
+            index,
+        )
+        .map(|id| (id, Confidence::Extracted));
+    }
+
+    // 3. Non-Rust member call (`member:recv.name`): resolves ONLY if `recv` is a known class/type
+    //    or an explicitly imported module whose file defines a unique `name`.
+    if let Some(rest) = callee.strip_prefix("member:") {
+        let (recv, mname) = rest.split_once('.')?;
+        if let Some(id) = resolve_method_on_owner(
+            recv,
+            mname,
+            unit_lang,
+            unit_file,
+            imported_files,
+            &[],
+            index,
+        ) {
+            return Some((id, Confidence::Extracted));
+        }
+        let recv_lower = recv.to_ascii_lowercase();
+        let mut target_files: Vec<String> = imported_modules
+            .get(&recv_lower)
+            .cloned()
+            .unwrap_or_default();
+        if target_files.is_empty() {
+            for f in imported_files {
+                let stem = Path::new(f)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if stem == recv_lower {
+                    target_files.push(f.clone());
+                }
+            }
+        }
+        if !target_files.is_empty() {
+            if let Some(cands) = index.by_label.get(mname) {
+                let matched: Vec<&SymbolRef> = cands
+                    .iter()
+                    .filter(|s| {
+                        canonical_lang(&s.language) == unit_lang
+                            && target_files.contains(&s.source_file)
+                            && matches!(
+                                s.kind,
+                                NodeKind::Function
+                                    | NodeKind::Class
+                                    | NodeKind::Struct
+                                    | NodeKind::CobolProgram
+                            )
+                    })
+                    .collect();
+                if matched.len() == 1 {
+                    return Some((matched[0].canonical_id.clone(), Confidence::Extracted));
+                }
+            }
+        }
+        return None;
+    }
+
+    // 4. Explicit `::`-qualified path call: `path:crate::manifest::parse` or `path:JsonValue::parse`
+    if let Some(rest) = callee.strip_prefix("path:") {
+        let raw_segs: Vec<&str> = rest.split("::").filter(|s| !s.is_empty()).collect();
+        if raw_segs.len() < 2 {
+            return None;
+        }
+        let name = *raw_segs.last().unwrap();
+        let leading = raw_segs[0];
+        let mut rel_prefix: Vec<&str> = Vec::new();
+        for (i, &seg) in raw_segs[..raw_segs.len() - 1].iter().enumerate() {
+            if i == 0 && matches!(seg, "crate" | "self" | "super") {
+                continue;
+            }
+            rel_prefix.push(seg);
+        }
+
+        // 4a. Associated function / method on an explicit type (`Type::parse` or `mod::Type::parse`)
+        if let Some(&owner) = rel_prefix.last() {
+            let mod_before_owner = &rel_prefix[..rel_prefix.len() - 1];
+            if let Some(id) = resolve_method_on_owner(
+                owner,
+                name,
+                unit_lang,
+                unit_file,
+                imported_files,
+                mod_before_owner,
+                index,
+            ) {
+                return Some((id, Confidence::Extracted));
+            }
+        }
+
+        // 4b. Module-qualified free function / type constructor (`manifest::parse`, `crate::a::alpha`)
+        let candidates = index.by_label.get(name)?;
+        let free_same_lang: Vec<&SymbolRef> = candidates
+            .iter()
+            .filter(|s| {
+                canonical_lang(&s.language) == unit_lang
+                    && matches!(
+                        s.kind,
+                        NodeKind::Function
+                            | NodeKind::Class
+                            | NodeKind::Struct
+                            | NodeKind::CobolProgram
+                    )
+            })
+            .collect();
+
+        if free_same_lang.is_empty() {
+            return None;
+        }
+
+        if rel_prefix.is_empty() {
+            // `crate::foo` or `super::foo` or `self::foo`
+            let matched: Vec<&SymbolRef> = free_same_lang
+                .iter()
+                .copied()
+                .filter(|s| match leading {
+                    "self" => s.source_file == unit_file,
+                    "super" => {
+                        let parent_dir = Path::new(unit_file).parent().and_then(Path::parent);
+                        parent_dir
+                            .map(|pd| Path::new(&s.source_file).parent() == Some(pd))
+                            .unwrap_or(false)
+                    }
+                    "crate" => {
+                        s.source_file.ends_with("/lib.rs")
+                            || s.source_file == "src/lib.rs"
+                            || s.source_file == "lib.rs"
+                            || s.source_file.ends_with("/main.rs")
+                            || s.source_file == "src/main.rs"
+                    }
+                    _ => false,
+                })
+                .collect();
+            if matched.len() == 1 {
+                return Some((matched[0].canonical_id.clone(), Confidence::Extracted));
+            }
+            return None;
+        }
+
+        // Check module alias first (e.g. `use crate::foo as m; m::bar()`)
+        if rel_prefix.len() == 1 {
+            if let Some(alias_files) = imported_modules.get(&rel_prefix[0].to_ascii_lowercase()) {
+                let matched: Vec<&SymbolRef> = free_same_lang
+                    .iter()
+                    .copied()
+                    .filter(|s| alias_files.contains(&s.source_file))
+                    .collect();
+                if matched.len() == 1 {
+                    return Some((matched[0].canonical_id.clone(), Confidence::Extracted));
+                }
+            }
+        }
+
+        let matched: Vec<&SymbolRef> = free_same_lang
+            .iter()
+            .copied()
+            .filter(|s| file_matches_module_segments(&s.source_file, &rel_prefix))
+            .collect();
+        if matched.len() == 1 {
+            return Some((matched[0].canonical_id.clone(), Confidence::Extracted));
+        }
+        return None;
+    }
+
+    // 5. Bare unqualified call (`foo(...)`):
+    //    Must resolve via explicit symbol import, unique symbol in an explicitly imported file,
+    //    or same-directory package in package-scoped languages. NEVER matches methods or arbitrary repo symbols.
+    if let Some(sym_ids) = imported_symbols.get(callee) {
+        if sym_ids.len() == 1 {
+            return Some((sym_ids[0].clone(), Confidence::Extracted));
+        }
+    }
+
     let candidates = index.by_label.get(callee)?;
-    let same_lang: Vec<&SymbolRef> = candidates
+    let same_lang_free: Vec<&SymbolRef> = candidates
         .iter()
         .filter(|s| {
             canonical_lang(&s.language) == unit_lang
                 && matches!(
                     s.kind,
                     NodeKind::Function
-                        | NodeKind::Method
                         | NodeKind::Class
                         | NodeKind::Struct
                         | NodeKind::CobolProgram
@@ -975,19 +1466,35 @@ fn resolve_call(
         })
         .collect();
 
-    if same_lang.is_empty() {
+    if same_lang_free.is_empty() {
         return None;
     }
-    // Prefer a match in an explicitly imported file
-    if let Some(hit) = same_lang
+
+    let in_imported: Vec<&SymbolRef> = same_lang_free
         .iter()
-        .find(|s| imported_files.contains(&s.source_file))
-    {
-        return Some((hit.canonical_id.clone(), Confidence::Extracted));
+        .copied()
+        .filter(|s| imported_files.contains(&s.source_file))
+        .collect();
+    if in_imported.len() == 1 {
+        return Some((in_imported[0].canonical_id.clone(), Confidence::Extracted));
     }
-    if same_lang.len() == 1 {
-        return Some((same_lang[0].canonical_id.clone(), Confidence::Inferred));
+
+    // Package-scoped languages share unqualified definitions across files in the same directory.
+    if matches!(
+        unit_lang,
+        "go" | "java" | "csharp" | "c" | "cpp" | "swift" | "kotlin"
+    ) {
+        let unit_dir = Path::new(unit_file).parent();
+        let same_dir: Vec<&SymbolRef> = same_lang_free
+            .iter()
+            .copied()
+            .filter(|s| Path::new(&s.source_file).parent() == unit_dir)
+            .collect();
+        if same_dir.len() == 1 {
+            return Some((same_dir[0].canonical_id.clone(), Confidence::Extracted));
+        }
     }
+
     None
 }
 
@@ -1316,5 +1823,123 @@ mod tests {
             .nodes
             .iter()
             .any(|n| n.label == "compute_total" && n.kind == NodeKind::Function));
+    }
+
+    #[test]
+    fn call_resolution_uses_path_and_receiver_type_and_leaves_unknowns_unresolved() {
+        let mut units = vec![
+            extract_code_file(
+                "src/manifest.rs",
+                "rust",
+                "pub fn parse(raw: &str) -> bool { !raw.is_empty() }\n",
+            ),
+            extract_code_file(
+                "src/json.rs",
+                "rust",
+                "pub fn parse(raw: &str) -> JsonVal { JsonVal }\npub struct JsonVal;\nimpl JsonVal {\n    pub fn as_str(&self) -> &str { \"\" }\n    pub fn is_empty(&self) -> bool { false }\n    pub fn any(&self) -> bool { false }\n}\n",
+            ),
+            extract_code_file(
+                "src/test_helpers.rs",
+                "rust",
+                "pub fn cfg() {}\npub fn helper() {}\n",
+            ),
+            extract_code_file(
+                "src/other.rs",
+                "rust",
+                "pub fn helper() {}\n",
+            ),
+            extract_code_file(
+                "src/verify.rs",
+                "rust",
+                r#"
+use crate::json::JsonVal;
+use crate::manifest;
+
+#[cfg(test)]
+pub fn verify_manifest(s: String, jv: &JsonVal) {
+    let _ = manifest::parse(s.as_str());
+    let _ = jv.as_str();
+    let _ = s.is_empty();
+    let _ = foo().any();
+    let _ = cfg!(unix);
+    helper();
+}
+"#,
+            ),
+        ];
+
+        resolve_all(&mut units);
+
+        let v_unit = units
+            .iter()
+            .find(|u| u.source_file == "src/verify.rs")
+            .unwrap();
+        let caller = "rust::src/verify.rs::verify_manifest";
+
+        // 1. Explicit module path `manifest::parse` resolves to `manifest.rs::parse`, NEVER `json.rs::parse`.
+        assert!(
+            v_unit.edges.iter().any(|e| e.src_canonical == caller
+                && e.tgt_canonical == "rust::src/manifest.rs::parse"
+                && e.relation == "calls"),
+            "manifest::parse must resolve to src/manifest.rs::parse; edges={:?}",
+            v_unit.edges
+        );
+        assert!(
+            !v_unit
+                .edges
+                .iter()
+                .any(|e| e.tgt_canonical == "rust::src/json.rs::parse"),
+            "manifest::parse must NOT resolve to src/json.rs::parse"
+        );
+
+        // 2. Typed receiver `jv: &JsonVal` resolves `jv.as_str()` to `JsonVal::as_str`.
+        assert!(
+            v_unit.edges.iter().any(|e| e.src_canonical == caller
+                && e.tgt_canonical == "rust::src/json.rs::JsonVal::as_str"
+                && e.relation == "calls"),
+            "jv.as_str() must resolve via receiver type JsonVal"
+        );
+
+        // 3. Unknown/std receivers `s.is_empty()`, `foo().any()` must NOT resolve to JsonVal::is_empty / JsonVal::any.
+        assert!(
+            !v_unit
+                .edges
+                .iter()
+                .any(|e| e.tgt_canonical.ends_with("::is_empty") || e.tgt_canonical.ends_with("::any")),
+            "std/unknown receiver calls must not link to unrelated methods: {:?}",
+            v_unit.edges
+        );
+
+        // 4. Macro `cfg!(unix)` and `#[cfg(test)]` must NOT link to `fn cfg()`.
+        assert!(
+            !v_unit
+                .edges
+                .iter()
+                .any(|e| e.tgt_canonical.ends_with("::cfg")),
+            "cfg! macro / #[cfg] attribute must not link to fn cfg()"
+        );
+
+        // 5. Ambiguous/unimported `helper()` must NOT link to either definition.
+        assert!(
+            !v_unit
+                .edges
+                .iter()
+                .any(|e| e.tgt_canonical.ends_with("::helper")),
+            "ambiguous bare helper() must not link"
+        );
+
+        // 6. Macros, unknown receivers, and ambiguous calls are counted in unresolved_calls.
+        assert!(v_unit
+            .unresolved_calls
+            .iter()
+            .any(|(_, tgt, rel)| tgt == "macro:cfg" && rel == "calls"));
+        assert!(v_unit
+            .unresolved_calls
+            .iter()
+            .any(|(_, tgt, rel)| tgt == "method:?::any" && rel == "calls"));
+        assert!(v_unit
+            .unresolved_calls
+            .iter()
+            .any(|(_, tgt, rel)| tgt == "helper" && rel == "calls"));
     }
 }
