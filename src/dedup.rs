@@ -1796,7 +1796,9 @@ mod tests {
         let rep = deduplicate_graph(&mut g);
         assert_eq!(rep.merged_count, 0, "no distinct functions should merge");
         assert_eq!(rep.nodes_after, 8);
-        assert!(g.id_to_idx.contains_key("rust::src/hooks.rs::install_hooks"));
+        assert!(g
+            .id_to_idx
+            .contains_key("rust::src/hooks.rs::install_hooks"));
         assert!(g
             .id_to_idx
             .contains_key("rust::src/hooks.rs::uninstall_hooks"));
