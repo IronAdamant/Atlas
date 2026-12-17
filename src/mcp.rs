@@ -630,7 +630,7 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
         let specs = vec![
             ToolSpec {
                 name: "atlas_build".to_string(),
-                description: "Build or refresh the Atlas knowledge graph for a repository or worktree. Reports file count, time, memory, and disk estimates; waits up to wait_seconds and joins any already-running build for the same project.".to_string(),
+                description: "Call when no Atlas graph exists yet, when a build is running and you want to wait for it, or when you want to refresh the graph or estimate build cost (files, time, memory, disk) before starting.".to_string(),
                 input_schema: schema_obj(
                     vec![
                         ("project_dir", prop("string", "Optional checkout or worktree directory (default: server's project).")),

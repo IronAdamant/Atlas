@@ -1,6 +1,6 @@
 # Atlas Specification
 
-Version 1 (`v0.1.0`, 2026-12-14, `GRAPH_SCHEMA_VERSION = 1`). Normative contract for `atlas` and `atlas-mcp`.
+Version 1 (`v0.1.1`, `GRAPH_SCHEMA_VERSION = 1`). Normative contract for `atlas` and `atlas-mcp`.
 
 ## 1. Crate & Security Invariants
 
@@ -13,20 +13,20 @@ Version 1 (`v0.1.0`, 2026-12-14, `GRAPH_SCHEMA_VERSION = 1`). Normative contract
 
 - **Graph model:** Dense `u32`-indexed directed multigraph with forward and reverse CSR offset/adjacency arrays (`out_offsets`, `out_edges`, `in_offsets`, `in_edges`), 29 `NodeKind` variants, 3-tier `Confidence` (`EXTRACTED = 1.0`, `INFERRED = 0.75`, `AMBIGUOUS = 0.40`), `Hyperedge` records, Leiden `CommunityInfo`, `unresolved_calls`, and 5-state `tool_ledger`.
 - **Binary snapshot (`atlas.bin`, `ATLS`):** 4-byte magic `b"ATLS"` + schema version (`1`) + binary-encoded deterministic graph payload + trailing Castagnoli CRC32C checksum, persisted via atomic temp-write + rename (`atomic_write_bytes`).
-- **Canonical JSON (`graph.json`):** Order-preserving RFC 8259 JSON encoding of `AtlasGraph` via `velum::json`.
+- **Canonical JSON (`graph.json`, opt-in via `--json-graph`):** Order-preserving RFC 8259 JSON encoding of `AtlasGraph` via `velum::json`. Not written by default to bound disk usage.
 - **Large-graph HTML binary payload (`GFY1`):** Automatically engaged when `node_count > 5000` (or `format = "gfy1"`). Embeds compact binary node/edge/community tables decoded client-side with vanilla JS `DataView` onto Canvas 2D with zero external CDN requests.
 - **Global cross-repo graph (`~/.atlas/global-graph.bin`):** Repo-local nodes are prefixed `<repo>::<canonical_id>`; external package stubs stay unprefixed; cross-repo edges emit `same_type_as` and `cross_repo_calls`.
 
-## 3. Detection, Extraction & Resolution (`detect.rs`, `scip.rs`, `extract_*.rs`, `resolve.rs`, `semantic.rs`)
+## 3. Detection, Extraction & Resolution (`detect.rs`, `scip.rs`, `extract_*.rs`, `resolve.rs`)
 
-- **Corpus filtering:** Applies `.gitignore`, `.atlasignore`, and `.atlasrc`; enforces 3-stage sensitive/binary/PEM exclusion; refuses symlinks escaping `repo_root`; excludes linked git worktrees and resolves worktrees to canonical root via `git rev-parse --git-common-dir`; stops deterministically at `max_files`.
+- **Corpus filtering:** Inside a Git repository, queries `git ls-files -z --cached --others --exclude-standard` so `.gitignore`, `.git/info/exclude`, and global `core.excludesFile` are all honoured, then applies `.atlasignore`, `.atlasrc`, 3-stage sensitive/binary/PEM exclusion (counting `skipped_sensitive`), symlink-escape refusal, nested-worktree exclusion, and deterministic early-stop at `max_files`. Linked git worktrees are treated as independent checkouts with their own files, `HEAD`, and store.
 - **Encoding resilience:** Text extraction uses lossy UTF-8 decoding (`read_text_lossy`) so real non-UTF-8 (for example Latin-1) source files are indexed cleanly rather than silently dropped.
 - **Modalities:**
   - SCIP binary protobuf (wire types `0`, `1`, `2`, `5`, packed/unpacked `range`) and SCIP JSON (`Confidence::Extracted`).
-  - 12 Tier-1 code lexers (Rust, Python, TS/JS/TSX + Vue/Svelte/Astro `<script>`, Go, Java, C/C++, C#, Swift, Kotlin, Ruby, PHP, Bash) + 5-language interface dispatch (`dispatches_to`).
+  - 12 line-heuristic code extractors (`tier = "line_heuristics"`, reading legacy `"ast"` on input) for Rust, Python, TS/JS/TSX + Vue/Svelte/Astro `<script>`, Go, Java, C/C++, C#, Swift, Kotlin, Ruby, PHP, Bash + strict path/receiver-typed call resolution + 5-language interface dispatch (`dispatches_to`).
   - Fixed (cols 7-72) and free-format COBOL/DB2/CICS (`PROGRAM-ID` incl. multi-line & quoted, `COPY`, `CALL`, `PERFORM`, DB2 `.dcl` + `EXEC SQL` with `WITH` CTE exclusion, `EXEC CICS` with `WORKING-STORAGE VALUE` literal resolution).
   - Markdown (`get_section` strictly root-confined, symlink-blocking, `velum::privacy::redact`-scrubbed), SQL DDL/DML, secret-redacted Terraform/HCL, env-keys-only MCP configs, package manifests, GitHub Actions workflows, and zip-bomb-capped `.docx`/`.xlsx`/`.pdf` via `velum::deflate`.
-  - Optional 9-backend semantic LLM pass fenced with `velum::fence::fence_untrusted_source`, SSRF-pinned stdin-only `curl -K -`, evidence-bound, and downgrading non-AST `EXTRACTED` claims to `INFERRED`.
+  - Strictly local and offline: zero network or LLM model calls.
 
 ## 4. Clustering & Analytics (`cluster.rs`, `analytics.rs`)
 
@@ -57,11 +57,14 @@ unless `--force` (`force == true`) is explicitly passed. Pre-overwrite saves cre
 ## 7. Freshness, Hooks & Opt-In Watch (`hooks.rs`, `watch.rs`)
 
 - **HEAD-move staleness (`check_staleness`):** Inspects `.git/HEAD` and ref mtimes against `.atlas/atlas.bin` in `<1ms` without invoking heavy scans.
-- **Git hooks (`atlas hook install`):** Installs strictly 4 detached hooks (`post-commit`, `post-checkout`, `post-merge`, `post-rewrite`) running `atlas refresh --if-stale --low-priority` (`nice -n 19`, `600s` timeout). Zero `PreToolUse` hooks.
+- **Git hooks (`atlas hook install`):** Installs strictly 4 detached hooks (`post-commit`, `post-checkout`, `post-merge`, `post-rewrite`) running `atlas refresh --if-stale` (`nice -n 19`, `600s` timeout). Zero `PreToolUse` hooks.
+- **Per-project store keying:** Absolute `ATLAS_DIR` resolves to `<ATLAS_DIR>/<folder>-<16-hex-sha256>/` so one store directory never serves another checkout or worktree. Relative or unset `ATLAS_DIR` resolves under `<repo_root>/`.
+- **Backup pruning:** Dated pre-overwrite binary backups (`atlas-backup-YYYYMMDD-HHMMSS.bin`) are pruned to the 2 most recent copies (`MAX_BACKUPS = 2`).
 - **Watch (`atlas watch`):** Strictly opt-in; debounced polling with inode-race-safe lockfile and contention queue draining.
 
-## 8. MCP Zero-Overlap & Security Boundaries (`mcp.rs`)
+## 8. MCP Zero-Overlap & Security Boundaries (`mcp.rs`, `build_jobs.rs`)
 
-- **Exact surface:** 15 non-overlapping tools (`ATLAS_MCP_TOOL_NAMES`) and 6 resources (`ATLAS_MCP_RESOURCE_URIS`), backed by an 8-project LRU cache (`MAX_CACHED_PROJECTS = 8`) with worktree root resolution.
-- **Mem-Harness zero-overlap (`ATLAS_MEM_HARNESS_MODE=1`, default `true`):** Blocks all single-repo symbol-navigation tools (`def`, `callers`, `callees`, `outline`, `importers`, `tests`, `import_cycles`, `affected` and `atlas_*` variants) with `ErrorClass::PolicyDenied` (`-32003`).
-- **Prompt fencing & confinement:** Every read tool result and resource passes through `velum::fence::fence_stored_data`. `atlas_get_section` and `atlas_export` enforce strict relative path confinement inside `project_dir` (refusing absolute paths, `..`, and symlinks). Optional `--http` transport enforces loopback `HostGuard` and `4 MiB` max body.
+- **Exact surface:** 15 non-overlapping tools (`ATLAS_MCP_TOOL_NAMES`, including `atlas_build` and excluding network `atlas_pr_impact`) and 6 resources (`ATLAS_MCP_RESOURCE_URIS`), backed by an 8-project LRU cache (`MAX_CACHED_PROJECTS = 8`), first-read background builds, and `behind_commits`/`analysed_at`/`analysed_commit` staleness reporting.
+- **Mem-Harness zero-overlap (`ATLAS_MEM_HARNESS_MODE=1`, default `true`):** Does not expose single-repo symbol-navigation tools (`def`, `callers`, `callees`, `outline`, `importers`, `tests`, `import_cycles`, `affected` and `atlas_*` variants); calling an unexposed tool returns JSON-RPC `-32004` (`unknown tool`).
+- **Git revision safety:** Every revision passed to `atlas_diff_impact` / `atlas diff-impact` is checked against leading `-`, length, and control characters, resolved via `git rev-parse --verify --quiet --end-of-options <name>^{commit}`, and only full commit SHAs reach `git diff --no-ext-diff --no-textconv --end-of-options`.
+- **Prompt fencing & confinement:** Every read tool result and resource passes through `velum::fence::fence_stored_data` (while `atlas_build` returns plain unfenced JSON). `atlas_get_section` and `atlas_export` enforce strict relative path confinement inside `project_dir` (refusing absolute paths, `..`, and symlinks). Optional `--http` transport enforces loopback `HostGuard` and `4 MiB` max body.

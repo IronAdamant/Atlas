@@ -1,12 +1,12 @@
 # Atlas - Agent Guide
 
-Single-file reference for AI coding agents working in or integrating with `Atlas` (`v0.1.0`, `GRAPH_SCHEMA_VERSION = 1`).
+Single-file reference for AI coding agents working in or integrating with `Atlas` (`v0.1.1`, `GRAPH_SCHEMA_VERSION = 1`).
 
 ## Purpose & Suite Role
 
 Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`std` multi-modal and cross-repo architectural knowledge graph compiler with SCIP decoding, 12 Tier-1 code lexers, COBOL/DB2/CICS extraction, Leiden/Louvain community detection, parallel CSR Brandes centrality, 3-tier deduplication with 6 fail-closed guards, shrink guards, and 11 offline visual/graph exports.
 
-- **Single-owner boundary:** Atlas owns `.atlas/` (`atlas.bin`, `graph.json`, checkout-portable cache, `.sig` labels, exports), `~/.atlas/global-graph.bin`, cross-modal architecture linking (code <-> SQL/Terraform/COBOL/Markdown/PDF/workflows), Leiden subsystems, God Nodes, Surprising Connections, local offline `diff_impact`, PR conflict matrices, and visual exports.
+- **Single-owner boundary:** Atlas owns `.atlas/` (or `<ATLAS_DIR>/<folder>-<16-hex-sha256>/` when `ATLAS_DIR` is absolute: `atlas.bin`, optional `graph.json`, `build-state.json`, pruned `backups/`, exports), `~/.atlas/global-graph.bin`, cross-modal architecture linking (code <-> SQL/Terraform/COBOL/Markdown/PDF/workflows), Leiden subsystems, God Nodes, Surprising Connections, local offline `diff_impact`, offline PR conflict matrices, and visual exports.
 - **What Atlas MUST NOT duplicate or mutate:**
   - **Hard zero-overlap with `stele`, `wikifier`, `chisel`:** Under `ATLAS_MEM_HARNESS_MODE=1` (default `true`), `atlas-mcp` MUST NEVER expose or invoke `def`, `callers`, `callees`, `outline`, `importers`, `tests`, `import_cycles`, `affected`, or `atlas_*` equivalents (`FORBIDDEN_OVERLAP_TOOLS` in `src/mcp.rs`).
   - **Zero foreign writes:** `src/mem_harness.rs` reads `stele`, `wikifier`, `.stele-context`, `.libellus`, and `mnema` strictly read-only.
@@ -17,7 +17,7 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 ## Architecture & Module Map
 
 ### Binaries & Library Root (`src/`)
-- `src/lib.rs` - Library root (`#![forbid(unsafe_code)]`), exposes `velum`, `types`, and all 26 Atlas modules.
+- `src/lib.rs` - Library root (`#![forbid(unsafe_code)]`), exposes `velum`, `types`, and all 25 Atlas modules.
 - `src/main.rs` - `atlas` CLI binary entrypoint (`#![forbid(unsafe_code)]`).
 - `src/bin/atlas_mcp.rs` - `atlas-mcp` MCP stdio / optional HTTP server binary (`#![forbid(unsafe_code)]`).
 
@@ -27,7 +27,7 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 ### Core Graph, Clustering, Analytics, Dedup, Shrink, Query & Global (`src/`)
 - `src/types.rs` - `GRAPH_SCHEMA_VERSION = 1`, `VELUM_EXPECTED_STAMP`, `Confidence` (`Extracted`/`Inferred`/`Ambiguous`), 29 `NodeKind` variants, `AtlasNode`, `AtlasEdge`, `Hyperedge`, `CommunityInfo`, `AtlasGraph`, `ExtractedUnit`, `DiffImpactReport`.
 - `src/graph.rs` - `u32` CSR multigraph builder, deterministic node/edge ordering, atomic `b"ATLS"` + CRC32C binary codec (`encode_atlas_bin`, `save_atlas_bin`, `load_atlas_bin`), canonical JSON codec, `atomic_write_bytes`.
-- `src/cache.rs` - Checkout-portable multi-tier cache (`$atlas-root$` path normalisation, `stat-index.json`, atomic `units/`, stale `.tmp`/`.pending` cleanup).
+- `src/build_jobs.rs` - Build cost estimation (`files`, `seconds`, `memory_mb`, `disk_mb`), cross-process single-flight `build.lock` / `build-state.json`, `BuildCoordinator`, and `atlas_build` / first-read background build lifecycle.
 - `src/cluster.rs` - Deterministic Leiden + integer-indexed Louvain (`0.5x` `AMBIGUOUS` edge attenuation, `--exclude-hubs`, internally connected refinement, 2-pass oversized/low-cohesion splitting, 64-bit XOR topology hashing, greedy 1-to-1 max-Jaccard cross-build ID stability, `.sig` strict-majority `SigLabelCache`).
 - `src/analytics.rs` - Thread-scoped `std::thread::scope` CSR Brandes betweenness (`BRANDES_EXACT_LIMIT = 1000`, `BRANDES_PIVOT_SAMPLES = 100`), God Nodes, `find_surprising_connections`, 5-family round-robin `generate_questions`.
 - `src/dedup.rs` - 3-tier deduplication (Stage 0 exact ID, Pass 1 NFKC+casefold exact label entropy `>= 2.5`, Pass 2 128-perm Mersenne-prime MinHash/LSH + Jaro-Winkler + Damerau-Levenshtein + `+5.0` same-community boost, Pass 3 optional tie-breaker) with ALL 6 fail-closed guards enforced over full Union-Find component pair closure (`check_component_merge_guards`) + acronym-CamelCase splitting.
@@ -37,15 +37,14 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 - `src/global.rs` - `~/.atlas/global-graph.bin` / `.json`: `<repo>::<canonical_id>` prefixing, unprefixed external stubs, `same_type_as` drift linking, `cross_repo_calls` resolution over `unresolved_calls`, `global_query`.
 
 ### Detection, Extraction, Resolution & Semantic Pass (`src/`)
-- `src/detect.rs` - `.gitignore`/`.atlasignore`/`.atlasrc`, 3-stage sensitive/binary/PEM filter, symlink-escape refusal, linked-worktree exclusion & `resolve_root_repo`, deterministic early-stop on `max_files`.
+- `src/detect.rs` - `git ls-files` corpus discovery (honouring `.gitignore`, `.git/info/exclude`, and global excludes) + fallback walk, `.atlasignore`/`.atlasrc`, 3-stage sensitive/binary/PEM filter with `skipped_sensitive` count, symlink-escape refusal, independent linked-worktree resolution (`resolve_root_repo`), deterministic early-stop on `max_files`.
 - `src/scip.rs` - Pure-`std` protobuf wire decoder (`0`/`1`/`2`/`5`, packed & unpacked `range`) + SCIP JSON decoder (`scip_def`, `scip_ref`, `scip_impl`, `scip_typed`).
 - `src/mem_harness.rs` - Strictly read-only Layer-0 `stele` + `wikifier` ingestion and `.stele-context` + `.libellus` + optional `mnema` learning overlay (`hot`, `dead_end`, `stale`, `decided`).
 - `src/extract_code.rs` - Pluggable `Extractor` trait + 12 Tier-1 lexers (Rust, Python, TS/JS/TSX + Vue/Svelte/Astro `<script>`, Go, Java, C/C++, C#, Swift, Kotlin, Ruby, PHP, UTF-8-safe Bash) + inline `NOTE:`/`WHY:`/`RATIONALE:` & `ADR`/`RFC` citations + embedded SQL/ORM refs + `unresolved_calls`.
 - `src/extract_cobol.rs` - Fixed (cols 7-72) & free-format COBOL/DB2/CICS (`PROGRAM-ID` incl. multi-line & quoted, `COPY`, static/dynamic `CALL`, `PERFORM`, inline `PARA. EXIT.`, DB2 `.dcl` + `EXEC SQL` with `WITH` CTE exclusion, `EXEC CICS` with `WORKING-STORAGE VALUE` resolution, guarded `is_free_format` for fixed-format `*>`, rationale).
 - `src/extract_structured.rs` - Markdown (headings, frontmatter, `[[wikilinks]]`, root-confined symlink-blocking `velum`-redacted `get_section`), SQL DDL/DML + optional read-only `psql`, secret-redacted Terraform/HCL, env-keys-only MCP configs, package manifests & GitHub Actions workflows.
 - `src/extract_multimodal.rs` - Pure-`std` `.docx`/`.xlsx`/`.pdf` via `velum::deflate` (zip-bomb capped) + optional `pdftotext` fallback + 5-state `ToolLedgerEntry` probes (`pdftotext`, `whisper`, `yt-dlp`, `gws`).
-- `src/resolve.rs` - `LanguageResolver`, 5-language `dispatches_to` (Rust traits, Go structural interfaces, TS/Java `implements`, Python ABC), cross-file/cross-modal linking, `read_text_lossy` for non-UTF-8 (Latin-1) files, `extract_repository`.
-- `src/semantic.rs` - Optional 9-backend semantic LLM pass (`Claude`, `OpenAi`, `Gemini`, `DeepSeek`, `Kimi`, `Bedrock`, `Azure`, native `TcpStream` `Ollama`, `ClaudeCli`), `velum::fence` defanging, 20k-char bisection, 60k-token chunking, evidence binding, non-AST `EXTRACTED` -> `INFERRED` downgrade, prompt-fingerprinted cache, `cost.json`, stdin-only SSRF-pinned `curl -K -`.
+- `src/resolve.rs` - `LanguageResolver`, strict path/receiver-typed call resolution, 5-language `dispatches_to` (Rust traits, Go structural interfaces, TS/Java `implements`, Python ABC), cross-file/cross-modal linking, `read_text_lossy` for non-UTF-8 (Latin-1) files, `extract_repository` / `extract_repository_with_report`.
 
 ### Exports, Freshness, PR Triage, MCP, CLI & Tests (`src/`, `tests/`)
 - `src/export_report.rs` - 14-section `GRAPH_REPORT.md` + APFS/case-collision-safe `export_wiki`.
@@ -53,10 +52,10 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 - `src/export_formats.rs` - Obsidian Vault (YAML frontmatter, Dataview hubs, `.obsidian/graph.json`, `.atlas-obsidian-manifest.json`), JSON Canvas 1.0, GraphML, strict XML 1.0 SVG (`&#183;`), Cypher, `push_neo4j` / `push_falkordb` with `ToolLedgerEntry` + dry-run mode.
 - `src/hooks.rs` - `<1ms` HEAD-move `check_staleness`, single-flight `refresh_if_stale`, 4 detached Git hooks (`post-commit`, `post-checkout`, `post-merge`, `post-rewrite`, 600s timeout, `nice -n 19`, zero `PreToolUse`), `.gitattributes` merge driver.
 - `src/watch.rs` - Strictly opt-in debounced `watch_repo` with inode-race-safe lockfile and contention queue draining.
-- `src/prs.rs` - `gh`-backed `analyze_repo_prs` (`ToolLedgerState::NotInstalled` graceful degradation) + pure-data offline `analyze_pr_conflicts`.
-- `src/mcp.rs` - `AtlasMcpHandler` (15 tools, 6 resources, `ATLAS_MEM_HARNESS_MODE=1` zero-overlap guard, 8-project LRU cache with worktree root resolution, `<stored-data>` fencing, stdio + optional `--http <addr>` loopback-guarded transport).
-- `src/cli.rs` - 20 CLI subcommands + `ready --json` (`stale`, `built_at_ms`, `head_moved_at_ms`, `hooks`, `tool_ledger`).
-- `tests/` - `zero_deps.rs` (3), `velum_copy.rs` (1), `integration.rs` (6), `adversarial_samples.rs` (8).
+- `src/prs.rs` - Pure-data offline `analyze_pr_conflicts` (zero `gh` or network calls).
+- `src/mcp.rs` - `AtlasMcpHandler` (15 tools incl. `atlas_build`, 6 resources, `ATLAS_MEM_HARNESS_MODE=1` zero-overlap guard, 8-project LRU cache, first-read background build, `behind_commits`/`analysed_at`/`analysed_commit`, compact JSON + `<stored-data>` fencing, stdio + optional `--http <addr>` loopback-guarded transport).
+- `src/cli.rs` - 20 CLI subcommands (each handling `--help` without side effects; `build` refuses single files) + extended `ready --json` (`state`, `behind_commits`, `analysed_at`, `analysed_commit`, `fix`, `fix_shell`, `build`, `hooks`, `tool_ledger`).
+- `tests/` - `zero_deps.rs` (3), `velum_copy.rs` (1), `npm_versions.rs` (1), `integration.rs` (7), `end_to_end.rs` (6), `adversarial_samples.rs` (8).
 
 ## Hard Invariants
 
@@ -79,7 +78,7 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 
 - **CLI (20 subcommands):** `build`, `refresh`, `query`, `path`, `explain`, `communities`, `god-nodes`, `surprises`, `questions`, `cross-impact`, `diff-impact`, `global` (`build`|`query`), `prs`, `export`, `hook` (`install`|`uninstall`|`status`), `watch`, `ready`, `mcp`, `version`, `help`.
 - **MCP (`atlas-mcp`, 15 tools + 6 resources):**
-  - Tools: `atlas_query_subgraph`, `atlas_shortest_path`, `atlas_explain_concept`, `atlas_communities`, `atlas_god_nodes`, `atlas_surprises`, `atlas_questions`, `atlas_hyperedges`, `atlas_get_section`, `atlas_cross_impact`, `atlas_diff_impact`, `atlas_global_query`, `atlas_pr_impact`, `atlas_export`, `atlas_graph_stats`.
+  - Tools: `atlas_build`, `atlas_query_subgraph`, `atlas_shortest_path`, `atlas_explain_concept`, `atlas_communities`, `atlas_god_nodes`, `atlas_surprises`, `atlas_questions`, `atlas_hyperedges`, `atlas_get_section`, `atlas_cross_impact`, `atlas_diff_impact`, `atlas_global_query`, `atlas_export`, `atlas_graph_stats`.
   - Resources: `atlas://report`, `atlas://stats`, `atlas://god-nodes`, `atlas://surprises`, `atlas://audit`, `atlas://questions`.
 
 ## Build, Lint & Test Commands
@@ -91,11 +90,11 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Verified `v0.1.0` receipt: `132/132` tests green (`114` unit + `8` adversarial + `6` integration + `1` `velum_copy` + `3` `zero_deps`), `0` clippy warnings, `Cargo.lock == 1` package.
+Verified receipt: `146/146` tests green (`120` unit + `8` adversarial + `6` end-to-end + `7` integration + `1` `npm_versions` + `1` `velum_copy` + `3` `zero_deps`), `0` clippy warnings (Windows + Linux), `Cargo.lock == 1` package.
 
 ## Gotchas & Safety Notes
 
 - **Transitive dedup safety:** Never bypass `check_component_merge_guards` when adding new dedup passes; pairwise checks alone allow bridging two distinct-language or distinct-file homonyms through an unknown-language intermediary.
-- **Linked git worktrees:** Always pass repository paths through `detect::resolve_root_repo` so MCP requests from a linked worktree reuse the canonical root `.atlas/` graph instead of building redundant copies.
+- **Linked git worktrees:** Each linked worktree resolves to its own checkout directory (`detect::resolve_root_repo`), gets its own keyed store under absolute `ATLAS_DIR`, and builds/diffs its own files and `HEAD`.
 - **Strict XML 1.0 in SVG/GraphML:** Never emit HTML-only named entities (such as `&middot;`) inside `<?xml version="1.0"?>` exports; use numeric character references (`&#183;`).
 - **Updating embedded Velum:** Copy all 12 files from a tagged `Velum/src/velum_core/`, update `VELUM_EXPECTED_STAMP` in `src/types.rs`, and verify with both `cargo test --locked` and `velum embed-check src/velum`.
