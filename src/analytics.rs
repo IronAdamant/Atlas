@@ -600,6 +600,17 @@ pub fn generate_questions(graph: &AtlasGraph, limit: usize) -> Vec<SuggestedQues
         })
         .collect();
     bridge_edges.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let format_comm = |cid_opt: Option<u32>| -> String {
+        match cid_opt {
+            Some(cid) => graph
+                .communities
+                .iter()
+                .find(|c| c.id == cid)
+                .map(|c| format!("{} (#{cid})", c.label))
+                .unwrap_or_else(|| format!("#{cid}")),
+            None => "unassigned".to_string(),
+        }
+    };
     for (_, eid) in bridge_edges.into_iter().take(limit) {
         let e = &graph.edges[eid as usize];
         let s = &graph.nodes[e.src as usize];
@@ -607,8 +618,12 @@ pub fn generate_questions(graph: &AtlasGraph, limit: usize) -> Vec<SuggestedQues
         bridge_q.push_back(SuggestedQuestion {
             family: "cross_community_bridge".to_string(),
             question: format!(
-                "Why does `{}` (community {:?}) depend on `{}` (community {:?}) via `{}`?",
-                s.label, s.community, t.label, t.community, e.relation
+                "Why does `{}` (community {}) depend on `{}` (community {}) via `{}`?",
+                s.label,
+                format_comm(s.community),
+                t.label,
+                format_comm(t.community),
+                e.relation
             ),
             anchor_nodes: vec![s.canonical_id.clone(), t.canonical_id.clone()],
         });
@@ -945,6 +960,13 @@ mod tests {
         assert_eq!(questions.len(), 5);
         let families: BTreeSet<&str> = questions.iter().map(|q| q.family.as_str()).collect();
         assert_eq!(families.len(), 5);
+        for q in &questions {
+            assert!(
+                !q.question.contains("Some("),
+                "question must never print Rust Option debug `Some(...)`: {}",
+                q.question
+            );
+        }
     }
 
     #[test]
