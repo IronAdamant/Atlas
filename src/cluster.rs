@@ -871,10 +871,8 @@ fn fold_tiny_and_enforce_ceiling(
                 }
             }
         }
-        let mut tiny_sorted: Vec<(usize, usize)> = tiny
-            .into_iter()
-            .map(|c| (sizes[&c], c))
-            .collect();
+        let mut tiny_sorted: Vec<(usize, usize)> =
+            tiny.into_iter().map(|c| (sizes[&c], c)).collect();
         tiny_sorted.sort_unstable();
 
         let mut parent: HashMap<usize, usize> = HashMap::new();
@@ -932,9 +930,7 @@ fn fold_tiny_and_enforce_ceiling(
         .map(|(&c, _)| c)
         .collect();
     let mut remainder_cid: Option<usize> = None;
-    if remaining_tiny.len() >= 2
-        || (remaining_tiny.len() == 1 && sizes.len() > ceiling)
-    {
+    if remaining_tiny.len() >= 2 || (remaining_tiny.len() == 1 && sizes.len() > ceiling) {
         let target_rem = remaining_tiny[0];
         let tiny_set: HashSet<usize> = remaining_tiny.iter().copied().collect();
         for c in comm.iter_mut() {
@@ -961,10 +957,8 @@ fn fold_tiny_and_enforce_ceiling(
                 }
             }
         }
-        let mut by_size: BTreeSet<(usize, usize)> = cur_sizes
-            .iter()
-            .map(|(&c, &sz)| (sz, c))
-            .collect();
+        let mut by_size: BTreeSet<(usize, usize)> =
+            cur_sizes.iter().map(|(&c, &sz)| (sz, c)).collect();
         let mut parent: HashMap<usize, usize> = HashMap::new();
 
         while cur_sizes.len() > ceiling {
@@ -972,7 +966,7 @@ fn fold_tiny_and_enforce_ceiling(
                 break;
             };
             by_size.remove(&(sz, c));
-            if Some(c) == remainder_cid && by_size.len() >= 1 {
+            if Some(c) == remainder_cid && !by_size.is_empty() {
                 // Keep remainder as the sink rather than merging it into a domain cluster if other small clusters remain.
                 let next_opt = by_size.iter().copied().next();
                 if let Some((sz2, c2)) = next_opt {
@@ -1044,8 +1038,7 @@ fn pick_merge_target(
                 None => true,
                 Some((pid, pw, psz)) => {
                     w > pw + 1e-12
-                        || ((w - pw).abs() <= 1e-12
-                            && (nsz < psz || (nsz == psz && nc < pid)))
+                        || ((w - pw).abs() <= 1e-12 && (nsz < psz || (nsz == psz && nc < pid)))
                 }
             };
             if better {
@@ -1186,7 +1179,8 @@ fn disambiguate_community_labels(graph: &AtlasGraph, communities: &mut [Communit
         }
 
         let base_label = communities[idxs[0]].label.clone();
-        let base_words: BTreeSet<String> = split_identifier_tokens(&base_label).into_iter().collect();
+        let base_words: BTreeSet<String> =
+            split_identifier_tokens(&base_label).into_iter().collect();
 
         for (pos, &ci) in idxs.iter().enumerate() {
             let ranked = &ranked_per[pos];
@@ -1784,7 +1778,9 @@ mod tests {
         );
         // Named remainder must hold the folded singletons.
         assert!(
-            g.communities.iter().any(|c| c.label.contains("Other / Unlinked")),
+            g.communities
+                .iter()
+                .any(|c| c.label.contains("Other / Unlinked")),
             "expected named remainder community, got {:?}",
             g.communities.iter().map(|c| &c.label).collect::<Vec<_>>()
         );

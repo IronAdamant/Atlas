@@ -1114,7 +1114,7 @@ fn resolve_import(
         if files.len() == 1 {
             let fid = &files[0];
             let fpath = fid.strip_prefix("file::").map(str::to_string);
-            let alias = explicit_alias.or_else(|| Some(stem_key));
+            let alias = explicit_alias.or(Some(stem_key));
             return Some(ResolvedImport {
                 tgt_id: fid.clone(),
                 tgt_file: fpath,
@@ -1913,7 +1913,8 @@ pub fn verify_manifest(s: String, jv: &JsonVal) {
             !v_unit
                 .edges
                 .iter()
-                .any(|e| e.tgt_canonical.ends_with("::is_empty") || e.tgt_canonical.ends_with("::any")),
+                .any(|e| e.tgt_canonical.ends_with("::is_empty")
+                    || e.tgt_canonical.ends_with("::any")),
             "std/unknown receiver calls must not link to unrelated methods: {:?}",
             v_unit.edges
         );
@@ -1984,21 +1985,29 @@ pub fn gamma() {}
         let all_edges: Vec<&RawEdge> = units.iter().flat_map(|u| u.edges.iter()).collect();
 
         assert!(
-            all_nodes.iter().any(|n| n.label == "alpha" && n.source_file == "src/lib.rs"),
+            all_nodes
+                .iter()
+                .any(|n| n.label == "alpha" && n.source_file == "src/lib.rs"),
             "alpha must still be extracted from src/lib.rs"
         );
         assert!(
-            all_nodes.iter().any(|n| n.label == "beta" && n.source_file == "src/lib.rs"),
+            all_nodes
+                .iter()
+                .any(|n| n.label == "beta" && n.source_file == "src/lib.rs"),
             "beta must still be extracted from src/lib.rs"
         );
         assert!(
-            all_nodes.iter().any(|n| n.label == "gamma" && n.source_file == "src/lib.rs"),
+            all_nodes
+                .iter()
+                .any(|n| n.label == "gamma" && n.source_file == "src/lib.rs"),
             "gamma must still be extracted from src/lib.rs"
         );
         assert!(
-            all_edges.iter().any(|e| e.src_canonical == "rust::src/lib.rs::alpha"
-                && e.tgt_canonical == "rust::src/lib.rs::beta"
-                && e.relation == "calls"),
+            all_edges
+                .iter()
+                .any(|e| e.src_canonical == "rust::src/lib.rs::alpha"
+                    && e.tgt_canonical == "rust::src/lib.rs::beta"
+                    && e.relation == "calls"),
             "call edge alpha -> beta must not be hollowed out by .stele-context"
         );
     }

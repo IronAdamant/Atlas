@@ -368,7 +368,8 @@ impl ExtractCtx {
                 };
 
                 if let Some(ty) = resolved_ty {
-                    if let Some(local_m) = self.local_methods.get(&(ty.clone(), name.clone())).cloned()
+                    if let Some(local_m) =
+                        self.local_methods.get(&(ty.clone(), name.clone())).cloned()
                     {
                         if local_m != caller {
                             self.add_edge(
@@ -403,8 +404,10 @@ impl ExtractCtx {
                     // In Python/TS/JS/Go/Java/C#/Swift/Kotlin/Ruby/PHP, `recv.name(` may be a
                     // module or static class call (`auth.verify()` or `AuthService.verify()`).
                     if !recv.contains('.') {
-                        if let Some(local_m) =
-                            self.local_methods.get(&(recv.clone(), name.clone())).cloned()
+                        if let Some(local_m) = self
+                            .local_methods
+                            .get(&(recv.clone(), name.clone()))
+                            .cloned()
                         {
                             if local_m != caller {
                                 self.add_edge(
@@ -604,18 +607,16 @@ fn mask_lines(content: &str, style: CommentStyle) -> Vec<String> {
                     CommentStyle::CStyle => {
                         // Single-line strings reset on newline unless escaped line continuation or backtick template.
                         if in_string == Some(b'"') || in_string == Some(b'\'') {
-                            let prev_backslash =
-                                (i >= 1 && bytes[i - 1] == b'\\')
-                                    || (i >= 2 && bytes[i - 1] == b'\r' && bytes[i - 2] == b'\\');
+                            let prev_backslash = (i >= 1 && bytes[i - 1] == b'\\')
+                                || (i >= 2 && bytes[i - 1] == b'\r' && bytes[i - 2] == b'\\');
                             if !prev_backslash {
                                 in_string = None;
                             }
                         }
                     }
                     CommentStyle::Hash => {
-                        let prev_backslash =
-                            (i >= 1 && bytes[i - 1] == b'\\')
-                                || (i >= 2 && bytes[i - 1] == b'\r' && bytes[i - 2] == b'\\');
+                        let prev_backslash = (i >= 1 && bytes[i - 1] == b'\\')
+                            || (i >= 2 && bytes[i - 1] == b'\r' && bytes[i - 2] == b'\\');
                         if !prev_backslash {
                             in_string = None;
                         }
@@ -645,14 +646,10 @@ fn mask_lines(content: &str, style: CommentStyle) -> Vec<String> {
         }
 
         if let Some(hashes) = rust_raw_hashes {
-            if b == b'"'
-                && i + hashes < len
-                && bytes[i + 1..=i + hashes].iter().all(|&c| c == b'#')
+            if b == b'"' && i + hashes < len && bytes[i + 1..=i + hashes].iter().all(|&c| c == b'#')
             {
                 out.push(b'"');
-                for _ in 0..hashes {
-                    out.push(b' ');
-                }
+                out.resize(out.len() + hashes, b' ');
                 rust_raw_hashes = None;
                 i += 1 + hashes;
             } else {
@@ -709,9 +706,7 @@ fn mask_lines(content: &str, style: CommentStyle) -> Vec<String> {
                 }
                 if style == CommentStyle::Rust {
                     if let Some((plen, hashes)) = match_rust_raw_string_start(bytes, i) {
-                        for _ in 0..(plen - 1) {
-                            out.push(b' ');
-                        }
+                        out.resize(out.len() + plen - 1, b' ');
                         out.push(b'"');
                         rust_raw_hashes = Some(hashes);
                         i += plen;
@@ -1233,15 +1228,7 @@ fn extract_rust_type_ident(raw_ty: &str) -> Option<String> {
             continue;
         }
         let unwrapped = [
-            "Box<",
-            "Arc<",
-            "Rc<",
-            "Option<",
-            "Mutex<",
-            "RwLock<",
-            "RefCell<",
-            "Cell<",
-            "Pin<",
+            "Box<", "Arc<", "Rc<", "Option<", "Mutex<", "RwLock<", "RefCell<", "Cell<", "Pin<",
         ]
         .iter()
         .find_map(|prefix| s.strip_prefix(prefix));
@@ -1253,11 +1240,15 @@ fn extract_rust_type_ident(raw_ty: &str) -> Option<String> {
     }
     let before_generic = s.split('<').next().unwrap_or(s).trim();
     let before_delim = before_generic
-        .split(|c: char| matches!(c, ',' | ')' | ';' | '=' | '{'))
+        .split([',', ')', ';', '=', '{'])
         .next()
         .unwrap_or(before_generic)
         .trim();
-    let last_seg = before_delim.rsplit("::").next().unwrap_or(before_delim).trim();
+    let last_seg = before_delim
+        .rsplit("::")
+        .next()
+        .unwrap_or(before_delim)
+        .trim();
     let ident = read_ident(last_seg)?;
     if ident.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
         Some(ident.to_string())
@@ -1370,7 +1361,7 @@ fn collect_rust_let_binding(
     if let Some((_, rhs)) = after_var.split_once('=') {
         let rhs = rhs.trim_start().trim_start_matches('&').trim_start();
         let rhs = rhs.strip_prefix("mut ").unwrap_or(rhs).trim_start();
-        if let Some(head) = rhs.split(|c: char| matches!(c, '(' | '{' | ';' | '.')).next() {
+        if let Some(head) = rhs.split(['(', '{', ';', '.']).next() {
             let head = head.trim();
             if head.contains("::") {
                 let segs: Vec<&str> = head
@@ -1468,7 +1459,11 @@ fn extract_rust(ctx: &mut ExtractCtx, content: &str) {
             if brace_depth == *open_d {
                 if let Some(open_pos) = mline.find('{') {
                     let (od, start_line, fid, mut vars) = pending_fn.take().unwrap();
-                    collect_rust_param_types(&mline[..open_pos], current_owner.as_deref(), &mut vars);
+                    collect_rust_param_types(
+                        &mline[..open_pos],
+                        current_owner.as_deref(),
+                        &mut vars,
+                    );
                     let after_brace = &mline[open_pos + 1..];
                     ctx.record_line_calls(
                         &fid,
@@ -1600,15 +1595,16 @@ fn extract_rust(ctx: &mut ExtractCtx, content: &str) {
                     let trait_name = last_type_ident(trait_part);
                     let type_name = last_type_ident(for_part);
                     if !trait_name.is_empty() && !type_name.is_empty() {
-                        let type_id = ctx.local_defs.get(&type_name).cloned().unwrap_or_else(|| {
-                            ctx.add_symbol(
-                                &type_name,
-                                NodeKind::Struct,
-                                line_no,
-                                None,
-                                BTreeMap::new(),
-                            )
-                        });
+                        let type_id =
+                            ctx.local_defs.get(&type_name).cloned().unwrap_or_else(|| {
+                                ctx.add_symbol(
+                                    &type_name,
+                                    NodeKind::Struct,
+                                    line_no,
+                                    None,
+                                    BTreeMap::new(),
+                                )
+                            });
                         ctx.append_node_meta_csv(&type_id, "implements", &trait_name);
                         if let Some(trait_id) = ctx.local_defs.get(&trait_name).cloned() {
                             ctx.add_edge(
@@ -1647,23 +1643,17 @@ fn extract_rust(ctx: &mut ExtractCtx, content: &str) {
                                 ));
                             }
                         } else if !trimmed.ends_with(';') {
-                            pending_scope = Some((
-                                brace_depth,
-                                "impl",
-                                type_name,
-                                type_id,
-                                Some(trait_name),
-                            ));
+                            pending_scope =
+                                Some((brace_depth, "impl", type_name, type_id, Some(trait_name)));
                         }
                     }
                 } else {
                     let type_name = last_type_ident(header);
                     if !type_name.is_empty() {
-                        let type_id = ctx
-                            .local_defs
-                            .get(&type_name)
-                            .cloned()
-                            .unwrap_or_else(|| format!("rust::{}::{}", ctx.rel_path, type_name));
+                        let type_id =
+                            ctx.local_defs.get(&type_name).cloned().unwrap_or_else(|| {
+                                format!("rust::{}::{}", ctx.rel_path, type_name)
+                            });
                         if let Some(inline_body) = inline_brace_body(trimmed) {
                             for fn_name in scan_inline_rust_fns(inline_body) {
                                 let mut meta = BTreeMap::new();
@@ -1743,10 +1733,7 @@ fn extract_rust(ctx: &mut ExtractCtx, content: &str) {
                     .last()
                     .map(|(_, _, id, _)| id.clone())
                     .unwrap_or_else(|| ctx.file_id.clone());
-                let vars_ref = fn_stack
-                    .last()
-                    .map(|(_, _, _, v)| v)
-                    .unwrap_or(&empty_vars);
+                let vars_ref = fn_stack.last().map(|(_, _, _, v)| v).unwrap_or(&empty_vars);
                 ctx.record_line_calls(
                     &caller,
                     mline,
@@ -4629,23 +4616,23 @@ fn phantom_from_raw_string() {}
 
         // Multi-line fn header keeps calls attributed to the fn, not the file node.
         assert!(
-            unit.edges
-                .iter()
-                .any(|e| e.src_canonical == outer && e.tgt_canonical == helper_a && e.relation == "calls"),
+            unit.edges.iter().any(|e| e.src_canonical == outer
+                && e.tgt_canonical == helper_a
+                && e.relation == "calls"),
             "multiline_header must call helper_a, edges: {:?}",
             unit.edges
         );
         // Nested fn keeps its own calls AND does not end the outer fn.
         assert!(
-            unit.edges
-                .iter()
-                .any(|e| e.src_canonical == inner && e.tgt_canonical == helper_b && e.relation == "calls"),
+            unit.edges.iter().any(|e| e.src_canonical == inner
+                && e.tgt_canonical == helper_b
+                && e.relation == "calls"),
             "inner_local must call helper_b"
         );
         assert!(
-            unit.edges
-                .iter()
-                .any(|e| e.src_canonical == outer && e.tgt_canonical == helper_after && e.relation == "calls"),
+            unit.edges.iter().any(|e| e.src_canonical == outer
+                && e.tgt_canonical == helper_after
+                && e.relation == "calls"),
             "multiline_header must still own calls after nested fn closes"
         );
         // Multi-line strings must not become phantom functions.

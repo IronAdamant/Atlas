@@ -276,13 +276,31 @@ fn diff_impact_refuses_a_revision_that_is_a_git_option_and_writes_no_file() {
         }
         let (text, is_error) = answer_text(&answers[4]);
         assert!(!is_error, "a real range still answers: {text}");
+        let body = text
+            .trim()
+            .strip_prefix("<stored-data>")
+            .and_then(|s| s.strip_suffix("</stored-data>"))
+            .unwrap_or(&text)
+            .trim();
+        let parsed = JsonValue::parse(body).expect("diff_impact answer is valid JSON");
+        let changed: Vec<&str> = parsed
+            .get("changed_files")
+            .and_then(JsonValue::as_array)
+            .expect("changed_files array")
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        assert_eq!(changed, vec!["src/a.rs"], "only the changed file is listed");
+        let affected: Vec<&str> = parsed
+            .get("affected_nodes")
+            .and_then(JsonValue::as_array)
+            .expect("affected_nodes array")
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
         assert!(
-            text.contains("src/a.rs"),
-            "the changed file is listed: {text}"
-        );
-        assert!(
-            !text.contains("src/b.rs"),
-            "an unchanged file is not: {text}"
+            affected.contains(&"rust::src/b.rs::beta"),
+            "caller beta in src/b.rs must appear in affected_nodes: {affected:?}"
         );
     }
 
