@@ -25,6 +25,12 @@ const MERSENNE_P: u64 = (1u64 << 61) - 1;
 const MINHASH_PERMS: usize = 128;
 const LSH_BANDS: usize = 32;
 const LSH_ROWS: usize = 4;
+/// Maximum number of individual guard-block records retained in [`DedupReport::blocked_by_guards`].
+/// Exact counts per guard are always recorded in [`DedupReport::guard_block_counts`].
+pub const MAX_BLOCKED_SAMPLE: usize = 64;
+const PASS1_EXACT_BUCKET_LIMIT: usize = 16;
+const PASS1_FILE_GROUP_CAP: usize = 32;
+const PASS1_NEIGHBOR_POSTING_CAP: usize = 64;
 
 /// A single completed deduplication merge.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +62,11 @@ pub struct DedupReport {
 }
 
 impl DedupReport {
+    /// Exact count of all candidate pairs blocked by merge guards across every guard kind.
+    pub fn total_blocked(&self) -> usize {
+        self.guard_block_counts.values().sum()
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let merges = JsonValue::Array(
             self.merges
@@ -784,6 +795,126 @@ pub fn deduplicate_graph(graph: &mut AtlasGraph) -> DedupReport {
     deduplicate_graph_with_hook(graph, none)
 }
 
+fn is_low_entropy_or_short(norm: &str) -> bool {
+    norm.chars().count() < 4 || shannon_entropy(norm) < 2.5 || is_generic_stop_name(norm)
+}
+
+fn record_guard_block(
+    report: &mut DedupReport,
+    graph: &AtlasGraph,
+    a: usize,
+    b: usize,
+    guard: &str,
+    reason: String,
+    count: usize,
+) {
+    *report
+        .guard_block_counts
+        .entry(guard.to_string())
+        .or_insert(0) += count;
+    if report.blocked_by_guards.len() < MAX_BLOCKED_SAMPLE {
+        report.blocked_by_guards.push(DedupBlocked {
+            left_canonical: graph.nodes[a].canonical_id.clone(),
+            right_canonical: graph.nodes[b].canonical_id.clone(),
+            guard: guard.to_string(),
+            reason,
+        });
+    }
+}
+
+fn pass1_bucket_candidates(graph: &AtlasGraph, indices: &[usize]) -> Vec<(usize, usize)> {
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let in_bucket: std::collections::HashSet<usize> = indices.iter().copied().collect();
+
+    // 1. Same-file groups (and empty-source_file nodes).
+    let mut by_file: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &idx in indices {
+        by_file
+            .entry(graph.nodes[idx].source_file.as_str())
+            .or_default()
+            .push(idx);
+    }
+    for (file, group) in &by_file {
+        if file.is_empty() {
+            // Nodes without a source_file can match any node in the bucket; cap to avoid O(K^2).
+            for &u in group.iter().take(PASS1_FILE_GROUP_CAP) {
+                for &v in indices.iter().take(PASS1_FILE_GROUP_CAP) {
+                    if u != v {
+                        pairs.push((u.min(v), u.max(v)));
+                    }
+                }
+            }
+            continue;
+        }
+        if group.len() <= 1 {
+            continue;
+        }
+        let capped = group.len().min(PASS1_FILE_GROUP_CAP);
+        for p in 0..capped {
+            for q in (p + 1)..capped {
+                let a = group[p].min(group[q]);
+                let b = group[p].max(group[q]);
+                pairs.push((a, b));
+            }
+        }
+    }
+
+    // 2. Explicit bridge edges & 3. Shared neighbors via bounded inverted index.
+    let mut nbr_postings: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut seen_nbrs: Vec<u32> = Vec::new();
+    for &idx in indices {
+        let u = idx as u32;
+        seen_nbrs.clear();
+        for &eid in graph
+            .out_edge_ids(u)
+            .iter()
+            .chain(graph.in_edge_ids(u).iter())
+        {
+            let Some(edge) = graph.edges.get(eid as usize) else {
+                continue;
+            };
+            let other = if edge.src == u { edge.tgt } else { edge.src };
+            if other == u {
+                continue;
+            }
+            if matches!(
+                edge.relation.as_str(),
+                "same_type_as" | "scip_impl" | "cites" | "alias_of"
+            ) && in_bucket.contains(&(other as usize))
+            {
+                let oi = other as usize;
+                pairs.push((idx.min(oi), idx.max(oi)));
+            }
+            seen_nbrs.push(other);
+        }
+        seen_nbrs.sort_unstable();
+        seen_nbrs.dedup();
+        for &nbr in &seen_nbrs {
+            let entry = nbr_postings.entry(nbr).or_default();
+            if entry.len() <= PASS1_NEIGHBOR_POSTING_CAP {
+                entry.push(idx);
+            }
+        }
+    }
+
+    for posting in nbr_postings.values() {
+        if posting.len() <= 1 || posting.len() > PASS1_NEIGHBOR_POSTING_CAP {
+            continue;
+        }
+        for p in 0..posting.len() {
+            for q in (p + 1)..posting.len() {
+                let a = posting[p].min(posting[q]);
+                let b = posting[p].max(posting[q]);
+                pairs.push((a, b));
+            }
+        }
+    }
+
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+}
+
 /// Run 3-tier entity deduplication with an optional Pass 3 `--dedup-llm` tie-breaker callback.
 ///
 /// The tie-breaker is only invoked on borderline candidates (`75.0 <= score < 88.0`) that
@@ -809,7 +940,6 @@ where
     }
 
     let mut uf = UnionFind::new(n);
-    let mut recorded_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut merge_records: Vec<(usize, usize, String, f64)> = Vec::new();
 
     // Stage 0: Exact canonical_id collision resolution (total-order).
@@ -839,25 +969,84 @@ where
         .iter()
         .map(|nd| normalize_label(&nd.label))
         .collect();
-    let mut by_norm: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let low_entropy: Vec<bool> = norm_labels
+        .iter()
+        .map(|nl| nl.is_empty() || is_low_entropy_or_short(nl))
+        .collect();
+    let mut by_norm: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, nl) in norm_labels.iter().enumerate() {
         if !nl.is_empty() {
-            by_norm.entry(nl.clone()).or_default().push(i);
+            by_norm.entry(nl.as_str()).or_default().push(i);
         }
     }
-    for indices in by_norm.values() {
+    for (nl, indices) in &by_norm {
         if indices.len() <= 1 {
             continue;
         }
-        for pos_a in 0..indices.len() {
-            for pos_b in (pos_a + 1)..indices.len() {
-                let a = indices[pos_a];
-                let b = indices[pos_b];
+        if is_low_entropy_or_short(nl) {
+            let total_pairs = indices.len().saturating_mul(indices.len() - 1) / 2;
+            record_guard_block(
+                &mut report,
+                graph,
+                indices[0],
+                indices[1],
+                "low_entropy_or_short",
+                format!(
+                    "refusing low-entropy/short/generic label bucket '{}' ({} nodes)",
+                    nl,
+                    indices.len()
+                ),
+                total_pairs,
+            );
+            continue;
+        }
+
+        if indices.len() <= PASS1_EXACT_BUCKET_LIMIT {
+            for pos_a in 0..indices.len() {
+                for pos_b in (pos_a + 1)..indices.len() {
+                    let a = indices[pos_a];
+                    let b = indices[pos_b];
+                    if uf.find(a) == uf.find(b) {
+                        continue;
+                    }
+                    match check_component_merge_guards(graph, &mut uf, a, b) {
+                        Ok(()) => {
+                            if uf.union(a, b) {
+                                merge_records.push((a, b, "pass1_exact_nfkc".to_string(), 100.0));
+                            }
+                        }
+                        Err((guard, reason)) => {
+                            record_guard_block(&mut report, graph, a, b, guard, reason, 1);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Bounded Pass-1 candidate generation: pairs in distinct files with neither an
+            // explicit bridge nor a shared neighbor are guaranteed to be rejected by
+            // `distinct_file_homonym` without enumerating O(K^2) pairs.
+            let candidates = pass1_bucket_candidates(graph, indices);
+            let total_pairs = indices.len().saturating_mul(indices.len() - 1) / 2;
+            let skipped = total_pairs.saturating_sub(candidates.len());
+            if skipped > 0 {
+                record_guard_block(
+                    &mut report,
+                    graph,
+                    indices[0],
+                    indices[1],
+                    "distinct_file_homonym",
+                    format!(
+                        "skipped {skipped} disjoint distinct-file homonym pairs in '{}' bucket ({} nodes)",
+                        nl,
+                        indices.len()
+                    ),
+                    skipped,
+                );
+            }
+            for (a, b) in candidates {
                 if uf.find(a) == uf.find(b) {
                     continue;
                 }
-                let pair = (a.min(b), a.max(b));
-                recorded_pairs.insert(pair);
                 match check_component_merge_guards(graph, &mut uf, a, b) {
                     Ok(()) => {
                         if uf.union(a, b) {
@@ -865,16 +1054,7 @@ where
                         }
                     }
                     Err((guard, reason)) => {
-                        *report
-                            .guard_block_counts
-                            .entry(guard.to_string())
-                            .or_insert(0) += 1;
-                        report.blocked_by_guards.push(DedupBlocked {
-                            left_canonical: graph.nodes[a].canonical_id.clone(),
-                            right_canonical: graph.nodes[b].canonical_id.clone(),
-                            guard: guard.to_string(),
-                            reason,
-                        });
+                        record_guard_block(&mut report, graph, a, b, guard, reason, 1);
                     }
                 }
             }
@@ -883,28 +1063,43 @@ where
 
     // Pass 2: 128-perm Mersenne-prime MinHash/LSH + Jaro-Winkler + Damerau-Levenshtein + +5.0 same-community boost.
     let params = build_minhash_params();
-    let sigs: Vec<[u64; MINHASH_PERMS]> = norm_labels
+    let sigs: Vec<Option<[u64; MINHASH_PERMS]>> = norm_labels
         .iter()
-        .map(|nl| {
-            let sh = shingle_hashes(nl);
-            compute_minhash_signature(&sh, &params)
+        .enumerate()
+        .map(|(i, nl)| {
+            if low_entropy[i] {
+                None
+            } else {
+                let sh = shingle_hashes(nl);
+                Some(compute_minhash_signature(&sh, &params))
+            }
         })
         .collect();
 
-    let mut candidate_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut candidate_pairs: Vec<(u32, u32)> = Vec::new();
     if n <= 200 {
         for a in 0..n {
+            if low_entropy[a] {
+                continue;
+            }
             for b in (a + 1)..n {
-                if !recorded_pairs.contains(&(a, b)) && uf.find(a) != uf.find(b) {
-                    candidate_pairs.insert((a, b));
+                if low_entropy[b]
+                    || norm_labels[a] == norm_labels[b]
+                    || uf.find(a) == uf.find(b)
+                {
+                    continue;
                 }
+                candidate_pairs.push((a as u32, b as u32));
             }
         }
     } else {
         for band in 0..LSH_BANDS {
             let start = band * LSH_ROWS;
             let mut buckets: HashMap<[u64; LSH_ROWS], Vec<usize>> = HashMap::new();
-            for (i, sig) in sigs.iter().enumerate() {
+            for (i, sig_opt) in sigs.iter().enumerate() {
+                let Some(sig) = sig_opt else {
+                    continue;
+                };
                 let key = [sig[start], sig[start + 1], sig[start + 2], sig[start + 3]];
                 buckets.entry(key).or_default().push(i);
             }
@@ -916,29 +1111,37 @@ where
                     for q in (p + 1)..bucket.len() {
                         let a = bucket[p].min(bucket[q]);
                         let b = bucket[p].max(bucket[q]);
-                        if !recorded_pairs.contains(&(a, b)) && uf.find(a) != uf.find(b) {
-                            candidate_pairs.insert((a, b));
+                        if norm_labels[a] == norm_labels[b]
+                            || uf.find(a) == uf.find(b)
+                            || !kinds_compatible(&graph.nodes[a].kind, &graph.nodes[b].kind)
+                        {
+                            continue;
                         }
+                        candidate_pairs.push((a as u32, b as u32));
                     }
                 }
             }
         }
+        candidate_pairs.sort_unstable();
+        candidate_pairs.dedup();
     }
 
-    for (a, b) in candidate_pairs {
+    for (a_u32, b_u32) in candidate_pairs {
+        let a = a_u32 as usize;
+        let b = b_u32 as usize;
         if uf.find(a) == uf.find(b) {
             continue;
         }
         let na = &norm_labels[a];
         let nb = &norm_labels[b];
-        if na.is_empty() || nb.is_empty() {
+        let (Some(sig_a), Some(sig_b)) = (&sigs[a], &sigs[b]) else {
             continue;
-        }
+        };
         let jw = jaro_winkler(na, nb);
         let max_len = na.chars().count().max(nb.chars().count()).max(1);
         let dl = damerau_levenshtein(na, nb);
         let dl_sim = 1.0 - (dl as f64 / max_len as f64);
-        let mh = minhash_similarity(&sigs[a], &sigs[b]);
+        let mh = minhash_similarity(sig_a, sig_b);
 
         let mut score = 100.0 * (0.45 * jw + 0.35 * dl_sim + 0.20 * mh);
         let same_comm = graph.nodes[a].community.is_some()
@@ -967,16 +1170,7 @@ where
                 }
             }
             Err((guard, reason)) => {
-                *report
-                    .guard_block_counts
-                    .entry(guard.to_string())
-                    .or_insert(0) += 1;
-                report.blocked_by_guards.push(DedupBlocked {
-                    left_canonical: graph.nodes[a].canonical_id.clone(),
-                    right_canonical: graph.nodes[b].canonical_id.clone(),
-                    guard: guard.to_string(),
-                    reason,
-                });
+                record_guard_block(&mut report, graph, a, b, guard, reason, 1);
             }
         }
     }
@@ -1580,5 +1774,64 @@ mod tests {
         assert!(rep
             .guard_block_counts
             .contains_key("cross_language_homonym"));
+    }
+
+    #[test]
+    fn large_homonym_buckets_stay_bounded_in_memory_and_time() {
+        let count = 600usize;
+        let mut nodes = Vec::with_capacity(count * 2 + 2);
+        for i in 0..count {
+            let file = format!("pkg_{i}/worker.py");
+            nodes.push(mk_node(
+                &format!("{file}::process_payload"),
+                "process_payload",
+                NodeKind::Function,
+                "python",
+                &file,
+            ));
+            nodes.push(mk_node(
+                &format!("{file}::run"),
+                "run",
+                NodeKind::Function,
+                "python",
+                &file,
+            ));
+        }
+        // Two bridged nodes inside the large bucket should still merge.
+        let bridge = RawEdge {
+            src_canonical: "pkg_0/worker.py::process_payload".to_string(),
+            tgt_canonical: "pkg_1/worker.py::process_payload".to_string(),
+            relation: "same_type_as".to_string(),
+            confidence: Confidence::Extracted,
+            confidence_score: 1.0,
+            weight: 1.0,
+            source_file: "pkg_0/worker.py".to_string(),
+            source_location: "pkg_0/worker.py:1".to_string(),
+            context: String::new(),
+            metadata: BTreeMap::new(),
+        };
+        let mut g = build_from_nodes_edges(nodes, vec![bridge]);
+        let rep = deduplicate_graph(&mut g);
+        assert_eq!(rep.merged_count, 1);
+        assert!(
+            rep.blocked_by_guards.len() <= MAX_BLOCKED_SAMPLE,
+            "blocked_by_guards sample exceeded cap: {}",
+            rep.blocked_by_guards.len()
+        );
+        let expected_pairs = count * (count - 1) / 2;
+        assert_eq!(
+            rep.guard_block_counts
+                .get("low_entropy_or_short")
+                .copied()
+                .unwrap_or(0),
+            expected_pairs
+        );
+        assert!(
+            rep.guard_block_counts
+                .get("distinct_file_homonym")
+                .copied()
+                .unwrap_or(0)
+                >= expected_pairs - 1
+        );
     }
 }
