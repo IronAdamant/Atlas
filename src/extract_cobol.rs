@@ -610,7 +610,7 @@ pub fn extract_cobol(rel_path: &str, content: &str) -> ExtractedUnit {
         source_file: norm_path,
         content_sha256: sha,
         language: "cobol".to_string(),
-        tier: "ast".to_string(),
+        tier: "line_heuristics".to_string(),
         nodes,
         edges,
         hyperedges: Vec::new(),

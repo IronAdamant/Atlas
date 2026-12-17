@@ -78,6 +78,7 @@ pub fn extract_code_file(rel_path: &str, language: &str, content: &str) -> Extra
         unresolved_calls: Vec::new(),
         seen_nodes: HashSet::new(),
         local_defs: HashMap::new(),
+        fn_spans: Vec::new(),
     };
     ctx.seen_nodes.insert(ctx.file_id.clone());
 
@@ -117,8 +118,10 @@ pub fn extract_code_file(rel_path: &str, language: &str, content: &str) -> Extra
     // 2. Embedded SQL / ORM table references for cross-modal SQL <-> Code linking in `resolve.rs`
     extract_inline_sql_table_refs(
         &ctx.rel_path,
+        &ctx.language,
         content,
         &ctx.nodes,
+        &ctx.fn_spans,
         &mut ctx.unresolved_calls,
     );
 
@@ -126,7 +129,7 @@ pub fn extract_code_file(rel_path: &str, language: &str, content: &str) -> Extra
         source_file: norm_path,
         content_sha256: sha,
         language: language.to_string(),
-        tier: "ast".to_string(),
+        tier: "line_heuristics".to_string(),
         nodes: ctx.nodes,
         edges: ctx.edges,
         hyperedges: Vec::new(),
@@ -143,6 +146,7 @@ struct ExtractCtx {
     unresolved_calls: Vec<(String, String, String)>,
     seen_nodes: HashSet<String>,
     local_defs: HashMap<String, String>,
+    fn_spans: Vec<(u32, u32, String)>,
 }
 
 impl ExtractCtx {
@@ -282,10 +286,46 @@ impl ExtractCtx {
 // Comment & String Masking (Line-Preserving Lexer Helper)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CommentStyle {
-    CStyle, // // and /* ... */
-    Hash,   // #
+    Rust,   // //, nested /* ... */, multi-line "..." and r#"..."# raw strings
+    CStyle, // // and /* ... */, backtick and """...""" multi-line strings
+    Hash,   // #, """...""" and '''...''' multi-line strings
+}
+
+fn comment_style_for_lang(language: &str) -> CommentStyle {
+    match language {
+        "rust" => CommentStyle::Rust,
+        "python" | "ruby" | "bash" => CommentStyle::Hash,
+        _ => CommentStyle::CStyle,
+    }
+}
+
+/// Checks whether `bytes[i..]` begins a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`).
+/// Returns `Some((prefix_len_incl_quote, hash_count))` when matched.
+fn match_rust_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && is_ident_cont(bytes[i - 1]) {
+        return None;
+    }
+    let len = bytes.len();
+    let r_pos = if bytes[i] == b'r' {
+        i
+    } else if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+        i + 1
+    } else {
+        return None;
+    };
+    let mut j = r_pos + 1;
+    let mut hashes = 0usize;
+    while j < len && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j < len && bytes[j] == b'"' {
+        Some((j - i + 1, hashes))
+    } else {
+        None
+    }
 }
 
 /// Replaces comment bodies and string literal interiors with spaces while preserving
@@ -295,32 +335,77 @@ fn mask_lines(content: &str, style: CommentStyle) -> Vec<String> {
     let len = bytes.len();
     let mut out = Vec::with_capacity(len);
     let mut i = 0usize;
-    let mut in_block_comment = false;
+    let mut block_comment_depth: usize = 0;
     let mut in_string: Option<u8> = None;
     let mut triple_quote: Option<u8> = None;
+    let mut rust_raw_hashes: Option<usize> = None;
 
     while i < len {
         let b = bytes[i];
         if b == b'\n' {
             out.push(b'\n');
-            if !matches!(style, CommentStyle::Hash) {
-                // Single-line strings reset on newline for C-style unless backtick template
-                if in_string == Some(b'"') || in_string == Some(b'\'') {
-                    in_string = None;
+            if rust_raw_hashes.is_none() && triple_quote.is_none() {
+                match style {
+                    CommentStyle::Rust => {
+                        // Rust regular double-quoted strings may span lines; only char literals end at newline.
+                        if in_string == Some(b'\'') {
+                            in_string = None;
+                        }
+                    }
+                    CommentStyle::CStyle => {
+                        // Single-line strings reset on newline unless escaped line continuation or backtick template.
+                        if in_string == Some(b'"') || in_string == Some(b'\'') {
+                            let prev_backslash =
+                                (i >= 1 && bytes[i - 1] == b'\\')
+                                    || (i >= 2 && bytes[i - 1] == b'\r' && bytes[i - 2] == b'\\');
+                            if !prev_backslash {
+                                in_string = None;
+                            }
+                        }
+                    }
+                    CommentStyle::Hash => {
+                        let prev_backslash =
+                            (i >= 1 && bytes[i - 1] == b'\\')
+                                || (i >= 2 && bytes[i - 1] == b'\r' && bytes[i - 2] == b'\\');
+                        if !prev_backslash {
+                            in_string = None;
+                        }
+                    }
                 }
-            } else if triple_quote.is_none() {
-                in_string = None;
             }
             i += 1;
             continue;
         }
 
-        if in_block_comment {
-            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+        if block_comment_depth > 0 {
+            if style == CommentStyle::Rust && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                 out.push(b' ');
                 out.push(b' ');
-                in_block_comment = false;
+                block_comment_depth += 1;
                 i += 2;
+            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                out.push(b' ');
+                out.push(b' ');
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                out.push(b' ');
+                i += 1;
+            }
+            continue;
+        }
+
+        if let Some(hashes) = rust_raw_hashes {
+            if b == b'"'
+                && i + hashes < len
+                && bytes[i + 1..=i + hashes].iter().all(|&c| c == b'#')
+            {
+                out.push(b'"');
+                for _ in 0..hashes {
+                    out.push(b' ');
+                }
+                rust_raw_hashes = None;
+                i += 1 + hashes;
             } else {
                 out.push(b' ');
                 i += 1;
@@ -358,7 +443,7 @@ fn mask_lines(content: &str, style: CommentStyle) -> Vec<String> {
         }
 
         match style {
-            CommentStyle::CStyle => {
+            CommentStyle::Rust | CommentStyle::CStyle => {
                 if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
                     while i < len && bytes[i] != b'\n' {
                         out.push(b' ');
@@ -369,11 +454,33 @@ fn mask_lines(content: &str, style: CommentStyle) -> Vec<String> {
                 if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                     out.push(b' ');
                     out.push(b' ');
-                    in_block_comment = true;
+                    block_comment_depth = 1;
                     i += 2;
                     continue;
                 }
-                if b == b'"' || b == b'`' {
+                if style == CommentStyle::Rust {
+                    if let Some((plen, hashes)) = match_rust_raw_string_start(bytes, i) {
+                        for _ in 0..(plen - 1) {
+                            out.push(b' ');
+                        }
+                        out.push(b'"');
+                        rust_raw_hashes = Some(hashes);
+                        i += plen;
+                        continue;
+                    }
+                }
+                if style == CommentStyle::CStyle
+                    && b == b'"'
+                    && i + 2 < len
+                    && bytes[i + 1] == b'"'
+                    && bytes[i + 2] == b'"'
+                {
+                    out.extend_from_slice(b"   ");
+                    triple_quote = Some(b'"');
+                    i += 3;
+                    continue;
+                }
+                if b == b'"' || (style == CommentStyle::CStyle && b == b'`') {
                     out.push(b);
                     in_string = Some(b);
                     i += 1;
@@ -382,8 +489,21 @@ fn mask_lines(content: &str, style: CommentStyle) -> Vec<String> {
                 if b == b'\'' {
                     // Distinguish char literals ('a', '\n') from Rust lifetimes ('a, 'static).
                     let is_char_lit = (i + 2 < len && bytes[i + 2] == b'\'')
-                        || (i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'');
-                    if is_char_lit {
+                        || (i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'')
+                        || (style == CommentStyle::CStyle && i + 1 < len && bytes[i + 1] != b'\n');
+                    if style == CommentStyle::Rust {
+                        let rust_char = (i + 2 < len && bytes[i + 2] == b'\'')
+                            || (i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'')
+                            || (i + 1 < len
+                                && bytes[i + 1] == b'\\'
+                                && bytes[i + 2..].iter().take(10).any(|&c| c == b'\''));
+                        if rust_char {
+                            out.push(b);
+                            in_string = Some(b'\'');
+                        } else {
+                            out.push(b);
+                        }
+                    } else if is_char_lit {
                         out.push(b);
                         in_string = Some(b'\'');
                     } else {
@@ -635,186 +755,272 @@ fn extract_quoted_string(line: &str) -> Option<String> {
 
 fn extract_rust(ctx: &mut ExtractCtx, content: &str) {
     let raw_lines: Vec<&str> = content.lines().collect();
-    let masked = mask_lines(content, CommentStyle::CStyle);
+    let masked = mask_lines(content, CommentStyle::Rust);
     let mut brace_depth: i32 = 0;
 
     // Active scope: (closing_depth, kind, owner_name, owner_canonical, impl_trait_opt)
     let mut scope_stack: Vec<(i32, &str, String, String, Option<String>)> = Vec::new();
-    let mut current_fn: Option<(i32, String)> = None;
+    let mut pending_scope: Option<(i32, &str, String, String, Option<String>)> = None;
+    // Active nested function stack: (closing_depth, start_line, canonical_id)
+    let mut fn_stack: Vec<(i32, u32, String)> = Vec::new();
+    let mut pending_fn: Option<(i32, u32, String)> = None;
 
     for (idx, mline) in masked.iter().enumerate() {
         let line_no = (idx + 1) as u32;
         let trimmed = mline.trim();
         let raw_trimmed = raw_lines.get(idx).copied().unwrap_or("").trim();
 
-        // `mod foo;` / `pub mod foo {`
-        if let Some(after_mod) = strip_rust_vis(trimmed).strip_prefix("mod ") {
-            if let Some(name) = read_ident(after_mod) {
-                let id = ctx.add_symbol(name, NodeKind::Module, line_no, None, BTreeMap::new());
-                if trimmed.ends_with(';') {
-                    ctx.record_import(name);
-                }
+        // Complete pending multi-line `trait` / `impl` / `mod` header once `{` arrives.
+        if let Some(ps) = pending_scope.as_ref() {
+            if brace_depth == ps.0 {
                 if trimmed.contains('{') {
-                    scope_stack.push((brace_depth, "mod", name.to_string(), id, None));
-                }
-            }
-        }
-
-        // `use crate::foo::{Bar, Baz};`
-        if let Some(after_use) = strip_rust_vis(raw_trimmed).strip_prefix("use ") {
-            let clean = after_use.trim_end_matches(';').trim();
-            for item in expand_rust_use(clean) {
-                ctx.record_import(&item);
-            }
-        }
-
-        let no_vis = strip_rust_vis(trimmed);
-
-        // `struct Name`
-        if let Some(rest) = no_vis.strip_prefix("struct ") {
-            if let Some(name) = read_ident(rest) {
-                ctx.add_symbol(name, NodeKind::Struct, line_no, None, BTreeMap::new());
-            }
-        } else if let Some(rest) = no_vis.strip_prefix("enum ") {
-            if let Some(name) = read_ident(rest) {
-                ctx.add_symbol(name, NodeKind::Class, line_no, None, BTreeMap::new());
-            }
-        } else if let Some(rest) = no_vis.strip_prefix("trait ") {
-            if let Some(name) = read_ident(rest) {
-                let id = ctx.add_symbol(name, NodeKind::Trait, line_no, None, BTreeMap::new());
-                if let Some(inline_body) = inline_brace_body(trimmed) {
-                    for stmt in inline_body.split(';') {
-                        if let Some(fn_name) = parse_rust_fn_name(strip_rust_vis(stmt.trim())) {
-                            let mut meta = BTreeMap::new();
-                            meta.insert("owner".to_string(), name.to_string());
-                            meta.insert("trait_method".to_string(), "true".to_string());
-                            ctx.add_symbol(fn_name, NodeKind::Method, line_no, Some(name), meta);
-                            ctx.append_node_meta_csv(&id, "trait_methods", fn_name);
-                        }
+                    let ps = pending_scope.take().unwrap();
+                    if brace_delta(mline) > 0 {
+                        scope_stack.push(ps);
                     }
-                } else if trimmed.contains('{') {
-                    scope_stack.push((brace_depth, "trait", name.to_string(), id, None));
+                } else if trimmed.ends_with(';') {
+                    pending_scope = None;
                 }
             }
-        } else if let Some(rest) = no_vis
-            .strip_prefix("impl ")
-            .or_else(|| no_vis.strip_prefix("impl<").map(skip_generics_after_lt))
-            .or_else(|| no_vis.strip_prefix("unsafe impl "))
-        {
-            let header = rest.split('{').next().unwrap_or(rest).trim();
-            if let Some((trait_part, for_part)) = split_word(header, " for ") {
-                let trait_name = last_type_ident(trait_part);
-                let type_name = last_type_ident(for_part);
-                if !trait_name.is_empty() && !type_name.is_empty() {
-                    let type_id = ctx.local_defs.get(&type_name).cloned().unwrap_or_else(|| {
-                        ctx.add_symbol(&type_name, NodeKind::Struct, line_no, None, BTreeMap::new())
-                    });
-                    ctx.append_node_meta_csv(&type_id, "implements", &trait_name);
-                    if let Some(trait_id) = ctx.local_defs.get(&trait_name).cloned() {
-                        ctx.add_edge(
-                            &type_id,
-                            &trait_id,
-                            "implements",
-                            Confidence::Extracted,
-                            line_no,
-                            "rust impl Trait for Type",
-                        );
+        }
+
+        // Complete pending multi-line `fn` header once `{` or `;` arrives.
+        let mut consumed_pending_fn_line = false;
+        if let Some((open_d, _, _)) = pending_fn.as_ref() {
+            if brace_depth == *open_d {
+                if let Some(open_pos) = mline.find('{') {
+                    let (od, start_line, fid) = pending_fn.take().unwrap();
+                    let after_brace = &mline[open_pos + 1..];
+                    for callee in scan_calls_in_line(after_brace) {
+                        ctx.record_call(&fid, &callee, line_no);
+                    }
+                    if brace_delta(mline) > 0 {
+                        fn_stack.push((od, start_line, fid));
                     } else {
-                        ctx.record_unresolved_rel(&type_id, &trait_name, "implements");
+                        ctx.fn_spans.push((start_line, line_no, fid));
                     }
+                    consumed_pending_fn_line = true;
+                } else if trimmed.ends_with(';') {
+                    pending_fn = None;
+                    consumed_pending_fn_line = true;
+                } else {
+                    // Still inside multi-line fn signature / where clause — do not scan as calls.
+                    consumed_pending_fn_line = true;
+                }
+            }
+        }
+
+        if !consumed_pending_fn_line {
+            // `mod foo;` / `pub mod foo {`
+            if let Some(after_mod) = strip_rust_vis(trimmed).strip_prefix("mod ") {
+                if let Some(name) = read_ident(after_mod) {
+                    let id = ctx.add_symbol(name, NodeKind::Module, line_no, None, BTreeMap::new());
+                    if trimmed.ends_with(';') {
+                        ctx.record_import(name);
+                    } else if trimmed.contains('{') {
+                        if brace_delta(mline) > 0 {
+                            scope_stack.push((brace_depth, "mod", name.to_string(), id, None));
+                        }
+                    } else {
+                        pending_scope = Some((brace_depth, "mod", name.to_string(), id, None));
+                    }
+                }
+            }
+
+            // `use crate::foo::{Bar, Baz};`
+            if let Some(after_use) = strip_rust_vis(raw_trimmed).strip_prefix("use ") {
+                let clean = after_use.trim_end_matches(';').trim();
+                for item in expand_rust_use(clean) {
+                    ctx.record_import(&item);
+                }
+            }
+
+            let no_vis = strip_rust_vis(trimmed);
+
+            // `struct Name`
+            if let Some(rest) = no_vis.strip_prefix("struct ") {
+                if let Some(name) = read_ident(rest) {
+                    ctx.add_symbol(name, NodeKind::Struct, line_no, None, BTreeMap::new());
+                }
+            } else if let Some(rest) = no_vis.strip_prefix("enum ") {
+                if let Some(name) = read_ident(rest) {
+                    ctx.add_symbol(name, NodeKind::Class, line_no, None, BTreeMap::new());
+                }
+            } else if let Some(rest) = no_vis.strip_prefix("trait ") {
+                if let Some(name) = read_ident(rest) {
+                    let id = ctx.add_symbol(name, NodeKind::Trait, line_no, None, BTreeMap::new());
                     if let Some(inline_body) = inline_brace_body(trimmed) {
-                        for fn_name in scan_inline_rust_fns(inline_body) {
-                            let mut meta = BTreeMap::new();
-                            meta.insert("owner".to_string(), type_name.clone());
-                            meta.insert("impl_for".to_string(), type_name.clone());
-                            meta.insert("impl_trait".to_string(), trait_name.clone());
-                            ctx.add_symbol(
-                                &fn_name,
-                                NodeKind::Method,
-                                line_no,
-                                Some(&type_name),
-                                meta,
-                            );
+                        for stmt in inline_body.split(';') {
+                            if let Some(fn_name) = parse_rust_fn_name(strip_rust_vis(stmt.trim())) {
+                                let mut meta = BTreeMap::new();
+                                meta.insert("owner".to_string(), name.to_string());
+                                meta.insert("trait_method".to_string(), "true".to_string());
+                                ctx.add_symbol(
+                                    fn_name,
+                                    NodeKind::Method,
+                                    line_no,
+                                    Some(name),
+                                    meta,
+                                );
+                                ctx.append_node_meta_csv(&id, "trait_methods", fn_name);
+                            }
                         }
                     } else if trimmed.contains('{') {
-                        scope_stack.push((
-                            brace_depth,
-                            "impl",
-                            type_name,
-                            type_id,
-                            Some(trait_name),
-                        ));
+                        if brace_delta(mline) > 0 {
+                            scope_stack.push((brace_depth, "trait", name.to_string(), id, None));
+                        }
+                    } else if !trimmed.ends_with(';') {
+                        pending_scope = Some((brace_depth, "trait", name.to_string(), id, None));
                     }
+                }
+            } else if let Some(rest) = no_vis
+                .strip_prefix("impl ")
+                .or_else(|| no_vis.strip_prefix("impl<").map(skip_generics_after_lt))
+                .or_else(|| no_vis.strip_prefix("unsafe impl "))
+            {
+                let header = rest.split('{').next().unwrap_or(rest).trim();
+                if let Some((trait_part, for_part)) = split_word(header, " for ") {
+                    let trait_name = last_type_ident(trait_part);
+                    let type_name = last_type_ident(for_part);
+                    if !trait_name.is_empty() && !type_name.is_empty() {
+                        let type_id = ctx.local_defs.get(&type_name).cloned().unwrap_or_else(|| {
+                            ctx.add_symbol(
+                                &type_name,
+                                NodeKind::Struct,
+                                line_no,
+                                None,
+                                BTreeMap::new(),
+                            )
+                        });
+                        ctx.append_node_meta_csv(&type_id, "implements", &trait_name);
+                        if let Some(trait_id) = ctx.local_defs.get(&trait_name).cloned() {
+                            ctx.add_edge(
+                                &type_id,
+                                &trait_id,
+                                "implements",
+                                Confidence::Extracted,
+                                line_no,
+                                "rust impl Trait for Type",
+                            );
+                        } else {
+                            ctx.record_unresolved_rel(&type_id, &trait_name, "implements");
+                        }
+                        if let Some(inline_body) = inline_brace_body(trimmed) {
+                            for fn_name in scan_inline_rust_fns(inline_body) {
+                                let mut meta = BTreeMap::new();
+                                meta.insert("owner".to_string(), type_name.clone());
+                                meta.insert("impl_for".to_string(), type_name.clone());
+                                meta.insert("impl_trait".to_string(), trait_name.clone());
+                                ctx.add_symbol(
+                                    &fn_name,
+                                    NodeKind::Method,
+                                    line_no,
+                                    Some(&type_name),
+                                    meta,
+                                );
+                            }
+                        } else if trimmed.contains('{') {
+                            if brace_delta(mline) > 0 {
+                                scope_stack.push((
+                                    brace_depth,
+                                    "impl",
+                                    type_name,
+                                    type_id,
+                                    Some(trait_name),
+                                ));
+                            }
+                        } else if !trimmed.ends_with(';') {
+                            pending_scope = Some((
+                                brace_depth,
+                                "impl",
+                                type_name,
+                                type_id,
+                                Some(trait_name),
+                            ));
+                        }
+                    }
+                } else {
+                    let type_name = last_type_ident(header);
+                    if !type_name.is_empty() {
+                        let type_id = ctx
+                            .local_defs
+                            .get(&type_name)
+                            .cloned()
+                            .unwrap_or_else(|| format!("rust::{}::{}", ctx.rel_path, type_name));
+                        if let Some(inline_body) = inline_brace_body(trimmed) {
+                            for fn_name in scan_inline_rust_fns(inline_body) {
+                                let mut meta = BTreeMap::new();
+                                meta.insert("owner".to_string(), type_name.clone());
+                                meta.insert("impl_for".to_string(), type_name.clone());
+                                ctx.add_symbol(
+                                    &fn_name,
+                                    NodeKind::Method,
+                                    line_no,
+                                    Some(&type_name),
+                                    meta,
+                                );
+                            }
+                        } else if trimmed.contains('{') {
+                            if brace_delta(mline) > 0 {
+                                scope_stack.push((brace_depth, "impl", type_name, type_id, None));
+                            }
+                        } else if !trimmed.ends_with(';') {
+                            pending_scope = Some((brace_depth, "impl", type_name, type_id, None));
+                        }
+                    }
+                }
+            } else if let Some(fn_name) = parse_rust_fn_name(no_vis) {
+                // A nested `fn` inside an existing function body is a local function, not a method of an enclosing impl/trait.
+                let active = if fn_stack.is_empty() {
+                    scope_stack.last().cloned()
+                } else {
+                    None
+                };
+                let fid = match active {
+                    Some((_, "trait", owner, owner_id, _)) => {
+                        let mut meta = BTreeMap::new();
+                        meta.insert("owner".to_string(), owner.clone());
+                        meta.insert("trait_method".to_string(), "true".to_string());
+                        let mid =
+                            ctx.add_symbol(fn_name, NodeKind::Method, line_no, Some(&owner), meta);
+                        ctx.append_node_meta_csv(&owner_id, "trait_methods", fn_name);
+                        mid
+                    }
+                    Some((_, "impl", owner, _owner_id, impl_trait)) => {
+                        let mut meta = BTreeMap::new();
+                        meta.insert("owner".to_string(), owner.clone());
+                        meta.insert("impl_for".to_string(), owner.clone());
+                        if let Some(tr) = impl_trait {
+                            meta.insert("impl_trait".to_string(), tr);
+                        }
+                        ctx.add_symbol(fn_name, NodeKind::Method, line_no, Some(&owner), meta)
+                    }
+                    _ => {
+                        ctx.add_symbol(fn_name, NodeKind::Function, line_no, None, BTreeMap::new())
+                    }
+                };
+                if let Some(open_pos) = mline.find('{') {
+                    let after_brace = &mline[open_pos + 1..];
+                    for callee in scan_calls_in_line(after_brace) {
+                        ctx.record_call(&fid, &callee, line_no);
+                    }
+                    if brace_delta(mline) > 0 {
+                        fn_stack.push((brace_depth, line_no, fid));
+                    } else {
+                        ctx.fn_spans.push((line_no, line_no, fid));
+                    }
+                } else if !trimmed.ends_with(';') {
+                    pending_fn = Some((brace_depth, line_no, fid));
                 }
             } else {
-                let type_name = last_type_ident(header);
-                if !type_name.is_empty() {
-                    let type_id = ctx
-                        .local_defs
-                        .get(&type_name)
-                        .cloned()
-                        .unwrap_or_else(|| format!("rust::{}::{}", ctx.rel_path, type_name));
-                    if let Some(inline_body) = inline_brace_body(trimmed) {
-                        for fn_name in scan_inline_rust_fns(inline_body) {
-                            let mut meta = BTreeMap::new();
-                            meta.insert("owner".to_string(), type_name.clone());
-                            meta.insert("impl_for".to_string(), type_name.clone());
-                            ctx.add_symbol(
-                                &fn_name,
-                                NodeKind::Method,
-                                line_no,
-                                Some(&type_name),
-                                meta,
-                            );
-                        }
-                    } else if trimmed.contains('{') {
-                        scope_stack.push((brace_depth, "impl", type_name, type_id, None));
-                    }
+                // Scan calls inside current function or file
+                let caller = fn_stack
+                    .last()
+                    .map(|(_, _, id)| id.clone())
+                    .unwrap_or_else(|| ctx.file_id.clone());
+                for callee in scan_calls_in_line(mline) {
+                    ctx.record_call(&caller, &callee, line_no);
                 }
-            }
-        } else if let Some(fn_name) = parse_rust_fn_name(no_vis) {
-            let active = scope_stack.last().cloned();
-            match active {
-                Some((_, "trait", owner, owner_id, _)) => {
-                    let mut meta = BTreeMap::new();
-                    meta.insert("owner".to_string(), owner.clone());
-                    meta.insert("trait_method".to_string(), "true".to_string());
-                    let mid =
-                        ctx.add_symbol(fn_name, NodeKind::Method, line_no, Some(&owner), meta);
-                    ctx.append_node_meta_csv(&owner_id, "trait_methods", fn_name);
-                    if trimmed.contains('{') {
-                        current_fn = Some((brace_depth, mid));
-                    }
-                }
-                Some((_, "impl", owner, _owner_id, impl_trait)) => {
-                    let mut meta = BTreeMap::new();
-                    meta.insert("owner".to_string(), owner.clone());
-                    meta.insert("impl_for".to_string(), owner.clone());
-                    if let Some(tr) = impl_trait {
-                        meta.insert("impl_trait".to_string(), tr);
-                    }
-                    let mid =
-                        ctx.add_symbol(fn_name, NodeKind::Method, line_no, Some(&owner), meta);
-                    if trimmed.contains('{') {
-                        current_fn = Some((brace_depth, mid));
-                    }
-                }
-                _ => {
-                    let fid =
-                        ctx.add_symbol(fn_name, NodeKind::Function, line_no, None, BTreeMap::new());
-                    if trimmed.contains('{') {
-                        current_fn = Some((brace_depth, fid));
-                    }
-                }
-            }
-        } else {
-            // Scan calls inside current function or file
-            let caller = current_fn
-                .as_ref()
-                .map(|(_, id)| id.clone())
-                .unwrap_or_else(|| ctx.file_id.clone());
-            for callee in scan_calls_in_line(mline) {
-                ctx.record_call(&caller, &callee, line_no);
             }
         }
 
@@ -826,11 +1032,18 @@ fn extract_rust(ctx: &mut ExtractCtx, content: &str) {
                 break;
             }
         }
-        if let Some((close_d, _)) = &current_fn {
+        while let Some((close_d, _, _)) = fn_stack.last() {
             if brace_depth <= *close_d {
-                current_fn = None;
+                let (_, start_line, fid) = fn_stack.pop().unwrap();
+                ctx.fn_spans.push((start_line, line_no, fid));
+            } else {
+                break;
             }
         }
+    }
+    let last_line = masked.len().max(1) as u32;
+    while let Some((_, start_line, fid)) = fn_stack.pop() {
+        ctx.fn_spans.push((start_line, last_line, fid));
     }
 }
 
@@ -2992,10 +3205,282 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// Scans code files for embedded SQL queries (`SELECT ... FROM tbl`, `INSERT INTO tbl`,
 /// `UPDATE tbl`, `DELETE FROM tbl`) and ORM table declarations so `resolve.rs` links
 /// code directly to SQL `NodeKind::Table` definitions!
+/// Extracts string literal contents (skipping all comments) along with their 1-based start line,
+/// collapsing internal newlines to spaces so multi-line SQL queries inside strings can be scanned
+/// without ever mistaking prose comments for SQL queries.
+fn extract_string_literals_with_lines(content: &str, style: CommentStyle) -> Vec<(u32, String)> {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut literals: Vec<(u32, String)> = Vec::new();
+    let mut i = 0usize;
+    let mut line_no: u32 = 1;
+    let mut block_comment_depth: usize = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            line_no += 1;
+            i += 1;
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if style == CommentStyle::Rust && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Skip line and block comments completely.
+        match style {
+            CommentStyle::Rust | CommentStyle::CStyle => {
+                if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                    while i < len && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    block_comment_depth = 1;
+                    i += 2;
+                    continue;
+                }
+            }
+            CommentStyle::Hash => {
+                if b == b'#' {
+                    while i < len && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Rust raw string literal: r"...", r#"..."#, br#"..."#
+        if style == CommentStyle::Rust {
+            if let Some((plen, hashes)) = match_rust_raw_string_start(bytes, i) {
+                let start_line = line_no;
+                i += plen;
+                let mut buf = Vec::new();
+                while i < len {
+                    let ch = bytes[i];
+                    if ch == b'"'
+                        && i + hashes < len
+                        && bytes[i + 1..=i + hashes].iter().all(|&c| c == b'#')
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    if ch == b'\n' {
+                        line_no += 1;
+                        buf.push(b' ');
+                    } else if ch != b'\r' {
+                        buf.push(ch);
+                    }
+                    i += 1;
+                }
+                if !buf.is_empty() {
+                    literals.push((start_line, String::from_utf8_lossy(&buf).into_owned()));
+                }
+                continue;
+            }
+        }
+
+        // Triple-quoted string literal (`"""..."""`, or `'''...'''` for Hash languages)
+        if ((b == b'"') || (style == CommentStyle::Hash && b == b'\''))
+            && i + 2 < len
+            && bytes[i + 1] == b
+            && bytes[i + 2] == b
+        {
+            let q = b;
+            let start_line = line_no;
+            i += 3;
+            let mut buf = Vec::new();
+            while i < len {
+                if bytes[i] == q && i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
+                    i += 3;
+                    break;
+                }
+                if bytes[i] == b'\\' && i + 1 < len {
+                    if bytes[i + 1] == b'\n' {
+                        line_no += 1;
+                        buf.push(b' ');
+                    } else {
+                        buf.push(bytes[i + 1]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    line_no += 1;
+                    buf.push(b' ');
+                } else if bytes[i] != b'\r' {
+                    buf.push(bytes[i]);
+                }
+                i += 1;
+            }
+            if !buf.is_empty() {
+                literals.push((start_line, String::from_utf8_lossy(&buf).into_owned()));
+            }
+            continue;
+        }
+
+        // Regular quoted string (`"..."`, `` `...` ``, or `'...'` in non-Rust)
+        let is_str_start = b == b'"'
+            || (style == CommentStyle::CStyle && b == b'`')
+            || (style != CommentStyle::Rust && b == b'\'');
+        if is_str_start {
+            let q = b;
+            let start_line = line_no;
+            i += 1;
+            let mut buf = Vec::new();
+            while i < len {
+                let ch = bytes[i];
+                if ch == b'\\' && i + 1 < len {
+                    if bytes[i + 1] == b'\n' {
+                        line_no += 1;
+                        buf.push(b' ');
+                    } else if matches!(bytes[i + 1], b'n' | b'r' | b't') {
+                        buf.push(b' ');
+                    } else {
+                        buf.push(bytes[i + 1]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if ch == q {
+                    i += 1;
+                    break;
+                }
+                if ch == b'\n' {
+                    line_no += 1;
+                    if style == CommentStyle::Rust || q == b'`' {
+                        buf.push(b' ');
+                        i += 1;
+                        continue;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                }
+                if ch != b'\r' {
+                    buf.push(ch);
+                }
+                i += 1;
+            }
+            if !buf.is_empty() {
+                literals.push((start_line, String::from_utf8_lossy(&buf).into_owned()));
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    literals
+}
+
+/// Strips comments from source while preserving string literals and line count,
+/// used for ORM table-name annotations (`__tablename__`, `#[table_name = ...]`, `@Table(...)`).
+fn strip_comments_keep_strings(content: &str, style: CommentStyle) -> Vec<String> {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::with_capacity(len);
+    let mut i = 0usize;
+    let mut block_depth: usize = 0;
+    let mut in_string: Option<u8> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            out.push(b'\n');
+            if style != CommentStyle::Rust && in_string != Some(b'`') {
+                in_string = None;
+            }
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if style == CommentStyle::Rust && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                out.extend_from_slice(b"  ");
+                i += 2;
+            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                out.extend_from_slice(b"  ");
+                i += 2;
+            } else {
+                out.push(b' ');
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = in_string {
+            out.push(b);
+            if b == b'\\' && i + 1 < len && bytes[i + 1] != b'\n' {
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_string = None;
+            }
+            i += 1;
+            continue;
+        }
+        match style {
+            CommentStyle::Rust | CommentStyle::CStyle => {
+                if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                    while i < len && bytes[i] != b'\n' {
+                        out.push(b' ');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    block_depth = 1;
+                    out.extend_from_slice(b"  ");
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' || (style == CommentStyle::CStyle && b == b'`') {
+                    in_string = Some(b);
+                }
+            }
+            CommentStyle::Hash => {
+                if b == b'#' {
+                    while i < len && bytes[i] != b'\n' {
+                        out.push(b' ');
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    in_string = Some(b);
+                }
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+
+    String::from_utf8_lossy(&out)
+        .split('\n')
+        .map(str::to_string)
+        .collect()
+}
+
 pub(crate) fn extract_inline_sql_table_refs(
     rel_path: &str,
+    language: &str,
     content: &str,
     nodes: &[RawNode],
+    fn_spans: &[(u32, u32, String)],
     unresolved_calls: &mut Vec<(String, String, String)>,
 ) {
     let file_id = format!("file::{rel_path}");
@@ -3007,41 +3492,65 @@ pub(crate) fn extract_inline_sql_table_refs(
         .map(|n| (n.source_line, n.canonical_id.clone()))
         .collect();
 
+    let style = comment_style_for_lang(language);
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
 
-    for (idx, line) in content.lines().enumerate() {
-        let line_no = (idx + 1) as u32;
-        let upper = line.to_ascii_uppercase();
-        let src = anchors
+    let anchor_for = |line_no: u32| -> String {
+        if let Some((_, _, id)) = fn_spans
+            .iter()
+            .filter(|(s, e, _)| *s <= line_no && line_no <= *e)
+            .min_by_key(|(s, e, _)| e.saturating_sub(*s))
+        {
+            return id.clone();
+        }
+        anchors
             .iter()
             .filter(|(l, _)| *l <= line_no)
             .max_by_key(|(l, _)| *l)
             .map(|(_, id)| id.clone())
-            .unwrap_or_else(|| file_id.clone());
+            .unwrap_or_else(|| file_id.clone())
+    };
 
-        // ORM table name hints: `__tablename__ = "users"`, `#[table_name = "users"]`, `@Table(name = "users")`
+    // 1. ORM table name hints on non-comment lines:
+    //    `__tablename__ = "users"`, `#[table_name = "users"]`, `@Table(name = "users")`
+    let code_lines = strip_comments_keep_strings(content, style);
+    for (idx, line) in code_lines.iter().enumerate() {
+        let line_no = (idx + 1) as u32;
         if line.contains("__tablename__") || line.contains("table_name") || line.contains("@Table(")
         {
             if let Some(tbl) = extract_quoted_string(line) {
                 let norm = tbl.trim().to_ascii_lowercase();
                 if is_plausible_sql_ident(&norm) {
-                    let key = (src.clone(), norm.clone(), "reads_table".to_string());
+                    let src = anchor_for(line_no);
+                    let key = (src, norm, "reads_table".to_string());
                     if seen.insert(key.clone()) {
                         unresolved_calls.push(key);
                     }
                 }
             }
         }
+    }
 
-        // Embedded SQL DML patterns (require uppercase SQL verb + clause to avoid prose noise)
-        let has_select = upper.contains("SELECT ");
-        let has_insert = upper.contains("INSERT INTO ");
-        let has_update = upper.contains("UPDATE ") && upper.contains(" SET ");
-        let has_delete = upper.contains("DELETE FROM ");
+    // 2. Embedded SQL DML strictly inside string literals (single-line or multi-line), never comments.
+    for (line_no, lit) in extract_string_literals_with_lines(content, style) {
+        let collapsed: String = lit.split_whitespace().collect::<Vec<_>>().join(" ");
+        let upper = collapsed.to_ascii_uppercase();
+        let padded = format!(" {collapsed} ");
+        let padded_upper = format!(" {upper} ");
+
+        let has_select = padded_upper.contains(" SELECT ");
+        let has_insert = padded_upper.contains(" INSERT INTO ");
+        let has_update = padded_upper.contains(" UPDATE ") && padded_upper.contains(" SET ");
+        let has_delete = padded_upper.contains(" DELETE FROM ");
+
+        if !has_select && !has_insert && !has_update && !has_delete {
+            continue;
+        }
+        let src = anchor_for(line_no);
 
         if has_select {
             for kw in [" FROM ", " JOIN "] {
-                for tbl in extract_tables_after_keyword(line, &upper, kw) {
+                for tbl in extract_tables_after_keyword(&padded, &padded_upper, kw) {
                     let key = (src.clone(), tbl, "reads_table".to_string());
                     if seen.insert(key.clone()) {
                         unresolved_calls.push(key);
@@ -3050,7 +3559,7 @@ pub(crate) fn extract_inline_sql_table_refs(
             }
         }
         if has_insert {
-            for tbl in extract_tables_after_keyword(line, &upper, "INSERT INTO ") {
+            for tbl in extract_tables_after_keyword(&padded, &padded_upper, " INSERT INTO ") {
                 let key = (src.clone(), tbl, "writes_table".to_string());
                 if seen.insert(key.clone()) {
                     unresolved_calls.push(key);
@@ -3058,7 +3567,7 @@ pub(crate) fn extract_inline_sql_table_refs(
             }
         }
         if has_update {
-            for tbl in extract_tables_after_keyword(line, &upper, "UPDATE ") {
+            for tbl in extract_tables_after_keyword(&padded, &padded_upper, " UPDATE ") {
                 let key = (src.clone(), tbl, "writes_table".to_string());
                 if seen.insert(key.clone()) {
                     unresolved_calls.push(key);
@@ -3066,7 +3575,7 @@ pub(crate) fn extract_inline_sql_table_refs(
             }
         }
         if has_delete {
-            for tbl in extract_tables_after_keyword(line, &upper, "DELETE FROM ") {
+            for tbl in extract_tables_after_keyword(&padded, &padded_upper, " DELETE FROM ") {
                 let key = (src.clone(), tbl, "writes_table".to_string());
                 if seen.insert(key.clone()) {
                     unresolved_calls.push(key);
@@ -3372,5 +3881,125 @@ impl Hasher for FastHasher {
             .unresolved_calls
             .iter()
             .any(|(_, tgt, rel)| tgt == "café/über_日本語.sh" && rel == "imports"));
+    }
+
+    #[test]
+    fn parsing_multiline_rust_fn_nested_fn_strings_and_sql_comments() {
+        let rust_src = r##"
+fn helper_a() {}
+fn helper_b() {}
+fn helper_after_nested() {}
+
+pub fn multiline_header(
+    first: usize,
+    second: &str,
+) -> usize
+where
+    usize: Copy,
+{
+    helper_a();
+    fn inner_local() {
+        helper_b();
+    }
+    inner_local();
+    helper_after_nested();
+    let multi = "
+fn phantom_from_double_quote() {}
+";
+    let raw_multi = r#"
+fn phantom_from_raw_string() {}
+"#;
+    let _ = (multi, raw_multi);
+    // select the cheapest item from orders
+    let q = "SELECT id, total
+        FROM invoices
+        JOIN customers ON invoices.customer_id = customers.id";
+    let _ = q;
+    first + second.len()
+}
+"##;
+        let unit = extract_code_file("src/billing.rs", "rust", rust_src);
+        assert_eq!(unit.tier, "line_heuristics");
+
+        let outer = "rust::src/billing.rs::multiline_header";
+        let helper_a = "rust::src/billing.rs::helper_a";
+        let helper_b = "rust::src/billing.rs::helper_b";
+        let helper_after = "rust::src/billing.rs::helper_after_nested";
+        let inner = "rust::src/billing.rs::inner_local";
+
+        // Multi-line fn header keeps calls attributed to the fn, not the file node.
+        assert!(
+            unit.edges
+                .iter()
+                .any(|e| e.src_canonical == outer && e.tgt_canonical == helper_a && e.relation == "calls"),
+            "multiline_header must call helper_a, edges: {:?}",
+            unit.edges
+        );
+        // Nested fn keeps its own calls AND does not end the outer fn.
+        assert!(
+            unit.edges
+                .iter()
+                .any(|e| e.src_canonical == inner && e.tgt_canonical == helper_b && e.relation == "calls"),
+            "inner_local must call helper_b"
+        );
+        assert!(
+            unit.edges
+                .iter()
+                .any(|e| e.src_canonical == outer && e.tgt_canonical == helper_after && e.relation == "calls"),
+            "multiline_header must still own calls after nested fn closes"
+        );
+        // Multi-line strings must not become phantom functions.
+        assert!(
+            !unit.nodes.iter().any(|n| n.label.starts_with("phantom_")),
+            "multi-line string contents must not produce phantom functions: {:?}",
+            unit.nodes.iter().map(|n| &n.label).collect::<Vec<_>>()
+        );
+        // Comment must NOT produce SQL reads_table, while multi-line SQL string MUST.
+        assert!(
+            !unit
+                .unresolved_calls
+                .iter()
+                .any(|(_, tgt, rel)| tgt == "orders" && rel == "reads_table"),
+            "comment must not be parsed as SQL query"
+        );
+        assert!(
+            unit.unresolved_calls
+                .iter()
+                .any(|(src, tgt, rel)| src == outer && tgt == "invoices" && rel == "reads_table"),
+            "multi-line SQL SELECT..FROM must extract invoices"
+        );
+        assert!(
+            unit.unresolved_calls
+                .iter()
+                .any(|(src, tgt, rel)| src == outer && tgt == "customers" && rel == "reads_table"),
+            "multi-line SQL JOIN must extract customers"
+        );
+
+        // Python comment vs multi-line triple-quoted SQL string.
+        let py_src = r#"
+def cheapest():
+    # select the cheapest item from orders
+    q = """
+        SELECT id
+        FROM products
+    """
+    return q
+"#;
+        let py_unit = extract_code_file("src/shop.py", "python", py_src);
+        assert_eq!(py_unit.tier, "line_heuristics");
+        assert!(
+            !py_unit
+                .unresolved_calls
+                .iter()
+                .any(|(_, tgt, rel)| tgt == "orders" && rel == "reads_table"),
+            "Python comment must not produce reads_table for orders"
+        );
+        assert!(
+            py_unit
+                .unresolved_calls
+                .iter()
+                .any(|(_, tgt, rel)| tgt == "products" && rel == "reads_table"),
+            "Python multi-line SQL string must produce reads_table for products"
+        );
     }
 }
