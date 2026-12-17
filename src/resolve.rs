@@ -1470,6 +1470,16 @@ fn resolve_call(
         return None;
     }
 
+    // Same-file forward call (`fn alpha() { beta(); }` where `fn beta()` is defined later in the same file).
+    let in_same_file: Vec<&SymbolRef> = same_lang_free
+        .iter()
+        .copied()
+        .filter(|s| s.source_file == unit_file)
+        .collect();
+    if in_same_file.len() == 1 {
+        return Some((in_same_file[0].canonical_id.clone(), Confidence::Extracted));
+    }
+
     let in_imported: Vec<&SymbolRef> = same_lang_free
         .iter()
         .copied()
@@ -1510,7 +1520,7 @@ pub fn extract_repository(
 ) -> Result<(Vec<ExtractedUnit>, Vec<ToolLedgerEntry>), String> {
     let detected = detect_corpus(root, max_files)?;
     let (scip_units, _scip_covered) = discover_and_ingest_scip(root)?;
-    let (layer0_units, layer0_covered) = ingest_layer0(root)?;
+    let (layer0_units, _layer0_covered) = ingest_layer0(root)?;
 
     let mut tool_ledger = probe_multimodal_tools();
     let mut units: Vec<ExtractedUnit> = Vec::new();
@@ -1524,10 +1534,8 @@ pub fn extract_repository(
     }
 
     for file in &detected {
-        // Avoid double-parsing files already covered by Layer-0 `stele` / `wikifier`!
-        if layer0_covered.contains(&file.rel_path) {
-            continue;
-        }
+        // Always extract source files directly so partial `.stele-context` / `.wikifier` snapshots
+        // can enrich metadata without ever hollowing out symbols or call edges.
 
         match file.modality.as_str() {
             "scip" => {
@@ -1941,5 +1949,57 @@ pub fn verify_manifest(s: String, jv: &JsonVal) {
             .unresolved_calls
             .iter()
             .any(|(_, tgt, rel)| tgt == "helper" && rel == "calls"));
+    }
+
+    #[test]
+    fn stele_context_reference_rows_do_not_hollow_the_graph() {
+        let tmp = TempDir::new("stele-no-hollow");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".stele-context")).unwrap();
+
+        fs::write(
+            root.join("src/lib.rs"),
+            r#"
+pub fn alpha() { beta(); }
+pub fn beta() { gamma(); }
+pub fn gamma() {}
+"#,
+        )
+        .unwrap();
+        // Shape B stele snapshot containing a `role: "reference"` row AND a partial definition row for `src/lib.rs`.
+        fs::write(
+            root.join(".stele-context/snapshot.json"),
+            r#"{
+                "symbols": [
+                    { "file": "src/lib.rs", "name": "alpha", "role": "reference", "line": 2 },
+                    { "file": "src/lib.rs", "name": "gamma", "role": "definition", "line": 4 }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let (units, _) = extract_repository(root, 0).expect("extract repo with .stele-context");
+        let all_nodes: Vec<&RawNode> = units.iter().flat_map(|u| u.nodes.iter()).collect();
+        let all_edges: Vec<&RawEdge> = units.iter().flat_map(|u| u.edges.iter()).collect();
+
+        assert!(
+            all_nodes.iter().any(|n| n.label == "alpha" && n.source_file == "src/lib.rs"),
+            "alpha must still be extracted from src/lib.rs"
+        );
+        assert!(
+            all_nodes.iter().any(|n| n.label == "beta" && n.source_file == "src/lib.rs"),
+            "beta must still be extracted from src/lib.rs"
+        );
+        assert!(
+            all_nodes.iter().any(|n| n.label == "gamma" && n.source_file == "src/lib.rs"),
+            "gamma must still be extracted from src/lib.rs"
+        );
+        assert!(
+            all_edges.iter().any(|e| e.src_canonical == "rust::src/lib.rs::alpha"
+                && e.tgt_canonical == "rust::src/lib.rs::beta"
+                && e.relation == "calls"),
+            "call edge alpha -> beta must not be hollowed out by .stele-context"
+        );
     }
 }
