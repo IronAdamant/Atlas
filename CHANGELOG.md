@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-18)
 
 ### Security
 - **A tool marked read-only could empty any file the server may write.** `atlas_diff_impact`
