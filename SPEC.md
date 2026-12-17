@@ -6,7 +6,7 @@ Version 1 (`v0.1.1`, `GRAPH_SCHEMA_VERSION = 1`). Normative contract for `atlas`
 
 1. **Zero external dependencies:** `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` empty; no `[target.*]` dependencies; `Cargo.lock` contains strictly 1 package (`atlas`).
 2. **Memory safety:** `#![forbid(unsafe_code)]` on all crate roots (`src/lib.rs`, `src/main.rs`, `src/bin/atlas_mcp.rs`).
-3. **Pinned Velum core:** `src/velum/` is a verbatim 12-file copy of `Velum/src/velum_core/` matching SHA-256 stamp `4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae`.
+3. **Pinned Velum core:** `src/velum/` is a verbatim 32-file copy of `Velum/src/velum_core/` matching SHA-256 stamp `352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8`.
 4. **Determinism:** Given identical repository inputs and options, graph construction (`encode_atlas_bin`) produces bit-identical output.
 
 ## 2. CSR Multigraph Schema & Binary Formats (`types.rs`, `graph.rs`, `export_html.rs`)

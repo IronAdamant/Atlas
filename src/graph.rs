@@ -1554,7 +1554,7 @@ pub fn load_graph_json(path: &Path) -> Result<AtlasGraph, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::velum::crypto::random_hex;
+    use crate::velum::crypto::id_hex;
 
     fn sample_unit(file: &str, nodes: Vec<RawNode>, edges: Vec<RawEdge>) -> ExtractedUnit {
         ExtractedUnit {
@@ -1679,7 +1679,7 @@ mod tests {
             detail: "ok".to_string(),
         });
 
-        let dir = std::env::temp_dir().join(format!("atlas-graph-test-{}", random_hex(6)));
+        let dir = std::env::temp_dir().join(format!("atlas-graph-test-{}", id_hex(6)));
         let bin_path = dir.join("atlas.bin");
         save_atlas_bin(&g, &bin_path).unwrap();
         let loaded_bin = load_atlas_bin(&bin_path).unwrap();

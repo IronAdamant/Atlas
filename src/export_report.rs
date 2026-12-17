@@ -832,7 +832,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!(
             "atlas-wiki-test-{}",
-            crate::velum::crypto::random_hex(6)
+            crate::velum::crypto::id_hex(6)
         ));
         let written = export_wiki(&g, &tmp).expect("export wiki");
         // index.md + 2 communities + 2 case-colliding god nodes = 5 distinct files!

@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use atlas::velum::crypto::random_hex;
+use atlas::velum::crypto::id_hex;
 use atlas::velum::json::JsonValue;
 
 const ATLAS: &str = env!("CARGO_BIN_EXE_atlas");
@@ -21,7 +21,7 @@ struct Scratch {
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("atlas-e2e-{tag}-{}", random_hex(6)));
+        let root = std::env::temp_dir().join(format!("atlas-e2e-{tag}-{}", id_hex(6)));
         fs::create_dir_all(root.join("repo")).expect("create scratch repo folder");
         fs::create_dir_all(root.join("store")).expect("create scratch store folder");
         // An empty global git configuration of our own, so no test depends on the machine's.

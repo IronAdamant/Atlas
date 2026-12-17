@@ -2470,13 +2470,13 @@ fn extract_github_workflow(norm_path: &str, content: &str) -> ExtractedUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::velum::crypto::random_hex;
+    use crate::velum::crypto::id_hex;
     use std::env;
 
     struct TempDir(std::path::PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let p = env::temp_dir().join(format!("atlas-struct-{tag}-{}", random_hex(6)));
+            let p = env::temp_dir().join(format!("atlas-struct-{tag}-{}", id_hex(6)));
             fs::create_dir_all(&p).unwrap();
             Self(p)
         }

@@ -537,7 +537,7 @@ mod tests {
     use super::*;
     use crate::graph::build_graph;
     use crate::types::{Confidence, RawEdge, RawNode};
-    use crate::velum::crypto::random_hex;
+    use crate::velum::crypto::id_hex;
 
     fn mk_unit(tier: &str, file: &str, names: &[&str], kind: NodeKind) -> ExtractedUnit {
         let mut nodes = Vec::new();
@@ -609,7 +609,7 @@ mod tests {
         assert!(guard_save_graph(Some(&prev), &shrunk, true).is_ok());
 
         // Safe save creates dated backup when allowed
-        let dir = std::env::temp_dir().join(format!("atlas-shrink-test-{}", random_hex(6)));
+        let dir = std::env::temp_dir().join(format!("atlas-shrink-test-{}", id_hex(6)));
         let backup_dir = dir.join("backups");
         let bin_path = dir.join("atlas.bin");
         let backup = safe_save_graph(

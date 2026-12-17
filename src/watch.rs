@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::detect::{detect_corpus, resolve_root_repo};
 use crate::hooks::{build_and_save_repo, BuildOptions};
 use crate::types::now_ms;
-use crate::velum::crypto::random_hex;
+use crate::velum::crypto::id_hex;
 use crate::velum::json::JsonValue;
 
 /// Configuration for the strictly opt-in debounced watch loop.
@@ -84,7 +84,7 @@ impl InodeSafeLock {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create lock dir {}: {e}", parent.display()))?;
         }
-        let token = random_hex(16);
+        let token = id_hex(16);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -285,7 +285,7 @@ mod tests {
 
     #[test]
     fn inode_safe_lock_prevents_double_acquire_and_protects_replaced_inode() {
-        let tmp = std::env::temp_dir().join(format!("atlas-watch-lock-{}", random_hex(6)));
+        let tmp = std::env::temp_dir().join(format!("atlas-watch-lock-{}", id_hex(6)));
         fs::create_dir_all(&tmp).unwrap();
         let lock_path = tmp.join("watch.lock");
 

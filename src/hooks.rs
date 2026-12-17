@@ -1073,7 +1073,7 @@ mod tests {
     fn check_staleness_runs_under_one_millisecond_and_detects_missing() {
         let tmp = std::env::temp_dir().join(format!(
             "atlas-hooks-test-{}",
-            crate::velum::crypto::random_hex(6)
+            crate::velum::crypto::id_hex(6)
         ));
         let git_logs = tmp.join(".git").join("logs");
         fs::create_dir_all(&git_logs).unwrap();

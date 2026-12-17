@@ -1198,14 +1198,14 @@ fn walk_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::velum::crypto::random_hex;
+    use crate::velum::crypto::id_hex;
     use std::env;
 
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let p = env::temp_dir().join(format!("atlas-detect-{tag}-{}", random_hex(6)));
+            let p = env::temp_dir().join(format!("atlas-detect-{tag}-{}", id_hex(6)));
             fs::create_dir_all(&p).unwrap();
             Self(p)
         }

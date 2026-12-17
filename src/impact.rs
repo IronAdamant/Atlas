@@ -901,10 +901,10 @@ mod tests {
 
     #[test]
     fn local_git_diff_impact_works_on_unpushed_repo() {
-        use crate::velum::crypto::random_hex;
+        use crate::velum::crypto::id_hex;
         use std::fs;
 
-        let dir = std::env::temp_dir().join(format!("atlas-git-diff-test-{}", random_hex(6)));
+        let dir = std::env::temp_dir().join(format!("atlas-git-diff-test-{}", id_hex(6)));
         fs::create_dir_all(dir.join("src")).unwrap();
         let dstr = dir.to_str().unwrap();
 

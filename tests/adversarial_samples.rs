@@ -40,7 +40,7 @@ use atlas::shrink::{guard_save_graph, safe_save_graph};
 use atlas::types::{
     AtlasEdge, AtlasGraph, AtlasNode, Confidence, ExtractedUnit, NodeKind, RawNode,
 };
-use atlas::velum::crypto::random_hex;
+use atlas::velum::crypto::id_hex;
 use atlas::velum::json::JsonValue;
 use atlas::velum::mcp::{handle_jsonrpc_line, Access, McpHandler};
 
@@ -56,7 +56,7 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("atlas-adv-{tag}-{}", random_hex(6)));
+        let path = std::env::temp_dir().join(format!("atlas-adv-{tag}-{}", id_hex(6)));
         fs::create_dir_all(&path).expect("create temp dir under std::env::temp_dir()");
         Self { path }
     }

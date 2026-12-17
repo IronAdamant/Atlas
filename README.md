@@ -35,7 +35,7 @@ Atlas (`v0.1.1`, `GRAPH_SCHEMA_VERSION = 1`) is a clean-room, zero-dependency, p
 
 - **Zero external dependencies:** `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are all empty; `Cargo.lock` contains strictly `1` package (`atlas`).
 - **Memory-safe & portable:** `#![forbid(unsafe_code)]` on every crate root (`lib.rs`, `main.rs`, `atlas_mcp.rs`); Rust `1.83` (`edition = "2021"`). MIT licence.
-- **Verified Velum core:** Embeds `Velum/src/velum_core/` verbatim at `src/velum/` and verifies its SHA-256 stamp (`4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae`) in `tests/velum_copy.rs`.
+- **Verified Velum core:** Embeds `Velum/src/velum_core/` verbatim at `src/velum/` (32 `.rs` files) and verifies its SHA-256 stamp (`352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8`) in `tests/velum_copy.rs`.
 - **Deterministic builds:** Canonical node sorting, integer-indexed CSR adjacency, and atomic `b"ATLS"` + CRC32C binary serialisation produce bit-identical `atlas.bin` output across repeated runs.
 
 ### Architecture, Extraction & Algorithms
@@ -182,7 +182,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Verified suite: `147/147` tests passing (`120` unit + `8` adversarial + `7` end-to-end + `7` integration + `1` `npm_versions` + `1` `velum_copy` SHA-256 stamp + `3` zero-dependency checks), `0` clippy warnings (Windows + Linux), `Cargo.lock == 1` package.
+Verified suite: `149/149` tests passing (`122` unit + `8` adversarial + `7` end-to-end + `7` integration + `1` `npm_versions` + `1` `velum_copy` SHA-256 stamp + `3` zero-dependency checks), `0` clippy warnings (Windows + Linux), `Cargo.lock == 1` package.
 
 ### Credits & Inspiration
 

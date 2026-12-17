@@ -21,8 +21,8 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 - `src/main.rs` - `atlas` CLI binary entrypoint (`#![forbid(unsafe_code)]`).
 - `src/bin/atlas_mcp.rs` - `atlas-mcp` MCP stdio / optional HTTP server binary (`#![forbid(unsafe_code)]`).
 
-### Embedded Velum Core (`src/velum/`, 12 `.rs` files - DO NOT EDIT!)
-- `src/velum/{mod,crypto,deflate,fence,http,json,mcp,os_tools,privacy,ssrf,toml,unicode}.rs` - Verbatim copy of `Velum/src/velum_core/` pinned to stamp `4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae` (`VELUM_EXPECTED_STAMP` in `src/types.rs`, verified by `tests/velum_copy.rs`).
+### Embedded Velum Core (`src/velum/`, 32 `.rs` files - DO NOT EDIT!)
+- `src/velum/*.rs` - Verbatim 32-file copy of `Velum/src/velum_core/` pinned to stamp `352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8` (`VELUM_EXPECTED_STAMP` in `src/types.rs`, verified by `tests/velum_copy.rs` and `velum embed-check src/velum`).
 
 ### Core Graph, Clustering, Analytics, Dedup, Shrink, Query & Global (`src/`)
 - `src/types.rs` - `GRAPH_SCHEMA_VERSION = 1`, `VELUM_EXPECTED_STAMP`, `Confidence` (`Extracted`/`Inferred`/`Ambiguous`), 29 `NodeKind` variants, `AtlasNode`, `AtlasEdge`, `Hyperedge`, `CommunityInfo`, `AtlasGraph`, `ExtractedUnit`, `DiffImpactReport`.
@@ -62,7 +62,7 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 1. **Zero external crates:** `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` empty, no `[target.*]`, `Cargo.lock == 1` (`atlas`). Enforced by `tests/zero_deps.rs`.
 2. **No unsafe code:** `#![forbid(unsafe_code)]` on `src/lib.rs`, `src/main.rs`, `src/bin/atlas_mcp.rs`.
 3. **Rust 1.83 MSRV:** Pinned via `rust-toolchain.toml` (`1.83.0`) and `Cargo.toml` (`rust-version = "1.83"`).
-4. **Verbatim Velum core:** Never edit `src/velum/*.rs`. Stamp must match `VELUM_EXPECTED_STAMP = "4cd19e258ff4f44440be2073f1c88e53e89a7644d1610590716f32e80b831aae"` (`tests/velum_copy.rs`).
+4. **Verbatim Velum core:** Never edit `src/velum/*.rs`. Stamp must match `VELUM_EXPECTED_STAMP = "352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8"` (`tests/velum_copy.rs`).
 5. **Mem-Harness zero-overlap:** `ATLAS_MEM_HARNESS_MODE=1` (default-on) enforces `validate_zero_overlap` and rejects `FORBIDDEN_OVERLAP_TOOLS` with `ErrorClass::PolicyDenied`.
 6. **Fail-closed dedup & shrink safety:**
    - All 6 false-merge guards (`distinct_file_homonym`, `incompatible_node_kind`, `cross_language_homonym`, `low_entropy_or_short`, `version_or_numeric_suffix`, `antonym_polarity`) MUST hold across full component pair closure prior to every Union-Find merge.
@@ -90,11 +90,11 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Verified receipt: `147/147` tests green (`120` unit + `8` adversarial + `7` end-to-end + `7` integration + `1` `npm_versions` + `1` `velum_copy` + `3` `zero_deps`), `0` clippy warnings (Windows + Linux), `Cargo.lock == 1` package.
+Verified receipt: `149/149` tests green (`122` unit + `8` adversarial + `7` end-to-end + `7` integration + `1` `npm_versions` + `1` `velum_copy` + `3` `zero_deps`), `0` clippy warnings (Windows + Linux), `Cargo.lock == 1` package.
 
 ## Gotchas & Safety Notes
 
 - **Transitive dedup safety:** Never bypass `check_component_merge_guards` when adding new dedup passes; pairwise checks alone allow bridging two distinct-language or distinct-file homonyms through an unknown-language intermediary.
 - **Linked git worktrees:** Each linked worktree resolves to its own checkout directory (`detect::resolve_root_repo`), gets its own keyed store under absolute `ATLAS_DIR`, and builds/diffs its own files and `HEAD`.
 - **Strict XML 1.0 in SVG/GraphML:** Never emit HTML-only named entities (such as `&middot;`) inside `<?xml version="1.0"?>` exports; use numeric character references (`&#183;`).
-- **Updating embedded Velum:** Copy all 12 files from a tagged `Velum/src/velum_core/`, update `VELUM_EXPECTED_STAMP` in `src/types.rs`, and verify with both `cargo test --locked` and `velum embed-check src/velum`.
+- **Updating embedded Velum:** Copy all 32 files from a tagged `Velum/src/velum_core/`, update `VELUM_EXPECTED_STAMP` in `src/types.rs`, and verify with both `cargo test --locked` and `velum embed-check src/velum`.

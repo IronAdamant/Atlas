@@ -1610,7 +1610,7 @@ mod tests {
 
     #[test]
     fn oversized_community_split_and_sig_label_cache() {
-        use crate::velum::crypto::random_hex;
+        use crate::velum::crypto::id_hex;
 
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
@@ -1665,7 +1665,7 @@ mod tests {
         assert!(g.communities.len() >= 2);
         assert!(g.communities.iter().all(|c| c.members.len() <= 8));
 
-        let path = std::env::temp_dir().join(format!("atlas-sig-{}.sig", random_hex(6)));
+        let path = std::env::temp_dir().join(format!("atlas-sig-{}.sig", id_hex(6)));
         let mut cache = SigLabelCache::default();
         cache.insert(
             g.communities[0].signature.clone(),
