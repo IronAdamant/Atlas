@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::analytics::{find_surprising_connections, generate_questions};
 use crate::build_jobs::{is_build_lock_active, read_build_state, record_completed_build};
-use crate::detect::resolve_root_repo;
+use crate::detect::{plain_path_string, resolve_root_repo};
 use crate::export_formats::{
     export_cypher, export_graphml, export_json_canvas, export_obsidian, export_svg,
 };
@@ -218,7 +218,8 @@ pub fn build_ready_json(repo_root: &Path) -> JsonValue {
             .map(|s| s.state == "failed")
             .unwrap_or(false);
 
-    let root_display = canonical.to_string_lossy().into_owned();
+    let root_display = plain_path_string(&canonical);
+    let atlas_dir_display = plain_path_string(&atlas_dir);
     let (c1_state, c1_fix, fix_shell) = if is_building {
         (
             "building",
@@ -290,10 +291,7 @@ pub fn build_ready_json(repo_root: &Path) -> JsonValue {
             JsonValue::Str(env!("CARGO_PKG_VERSION").to_string()),
         ),
         ("repo_root", JsonValue::Str(root_display)),
-        (
-            "atlas_dir",
-            JsonValue::Str(atlas_dir.to_string_lossy().into_owned()),
-        ),
+        ("atlas_dir", JsonValue::Str(atlas_dir_display)),
         ("stale", JsonValue::Bool(is_stale)),
         ("staleness_reason", JsonValue::Str(staleness.reason)),
         (
@@ -396,18 +394,65 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
+fn reject_unknown_flags(
+    cmd: &str,
+    args: &[String],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
         if value_flags.contains(&a) {
+            if i + 1 >= args.len() {
+                return Err(format!("flag '{a}' requires a value for `atlas {cmd}`"));
+            }
             i += 2;
             continue;
         }
-        if a.starts_with('-') {
+        if bool_flags.contains(&a) {
             i += 1;
             continue;
+        }
+        if let Some((name, _)) = a.split_once('=') {
+            if value_flags.contains(&name) {
+                i += 1;
+                continue;
+            }
+        }
+        if a.starts_with('-') {
+            return Err(format!(
+                "unknown flag '{a}' for `atlas {cmd}` (run `atlas {cmd} --help`)"
+            ));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut after_sep = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !after_sep && a == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if !after_sep {
+            if value_flags.contains(&a) {
+                i += 2;
+                continue;
+            }
+            if a.starts_with('-') {
+                i += 1;
+                continue;
+            }
         }
         out.push(args[i].clone());
         i += 1;
@@ -644,6 +689,18 @@ pub fn run_cli(args: &[String]) -> i32 {
 }
 
 fn cmd_build(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags(
+        "build",
+        args,
+        &["--out", "--max-files", "--repo"],
+        &[
+            "--exclude-hubs",
+            "--force",
+            "--deterministic",
+            "--json-graph",
+            "--json",
+        ],
+    )?;
     let pos = positional_args(args, &["--out", "--max-files", "--repo"]);
     let repo = flag_value(args, "--repo")
         .or_else(|| pos.first().cloned())
@@ -699,6 +756,18 @@ fn cmd_refresh(args: &[String]) -> Result<(), String> {
                 .to_string(),
         );
     }
+    reject_unknown_flags(
+        "refresh",
+        args,
+        &["--out", "--max-files", "--repo"],
+        &[
+            "--if-stale",
+            "--force",
+            "--exclude-hubs",
+            "--json-graph",
+            "--json",
+        ],
+    )?;
     let pos = positional_args(args, &["--out", "--max-files", "--repo"]);
     let repo = flag_value(args, "--repo")
         .or_else(|| pos.first().cloned())
@@ -740,6 +809,12 @@ fn cmd_refresh(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_query(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags(
+        "query",
+        args,
+        &["--repo", "--max-nodes", "--max-chars"],
+        &["--no-fuzzy", "--json"],
+    )?;
     let pos = positional_args(args, &["--repo", "--max-nodes", "--max-chars"]);
     let query = pos.join(" ");
     if query.trim().is_empty() {
@@ -762,6 +837,7 @@ fn cmd_query(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_path(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags("path", args, &["--repo", "--max-depth"], &["--json"])?;
     let pos = positional_args(args, &["--repo", "--max-depth"]);
     if pos.len() < 2 {
         return Err("usage: atlas path <source> <target>".to_string());
@@ -789,6 +865,7 @@ fn cmd_path(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_explain(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags("explain", args, &["--repo"], &["--json"])?;
     let pos = positional_args(args, &["--repo"]);
     let query = pos.join(" ");
     if query.trim().is_empty() {
@@ -804,6 +881,7 @@ fn cmd_explain(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_communities(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags("communities", args, &["--repo", "--limit"], &["--json"])?;
     let repo = flag_value(args, "--repo")
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
@@ -850,6 +928,7 @@ fn cmd_communities(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_god_nodes(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags("god-nodes", args, &["--repo", "--limit"], &["--json"])?;
     let repo = flag_value(args, "--repo")
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
@@ -909,6 +988,7 @@ fn cmd_god_nodes(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_surprises(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags("surprises", args, &["--repo", "--limit"], &["--json"])?;
     let repo = flag_value(args, "--repo")
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
@@ -946,6 +1026,7 @@ fn cmd_surprises(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_questions(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags("questions", args, &["--repo", "--limit"], &["--json"])?;
     let repo = flag_value(args, "--repo")
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
@@ -981,6 +1062,7 @@ fn cmd_questions(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_cross_impact(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags("cross-impact", args, &["--repo", "--max-hops"], &["--json"])?;
     let targets = positional_args(args, &["--repo", "--max-hops"]);
     if targets.is_empty() {
         return Err("usage: atlas cross-impact <target...>".to_string());
@@ -998,6 +1080,12 @@ fn cmd_cross_impact(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_diff_impact(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags(
+        "diff-impact",
+        args,
+        &["--repo", "--base", "--head", "--prev"],
+        &["--json"],
+    )?;
     let repo = flag_value(args, "--repo")
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
@@ -1022,6 +1110,7 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
     let rest = &args[1..];
     match sub {
         "build" => {
+            reject_unknown_flags("global build", rest, &["--out"], &["--json"])?;
             let repo_paths = positional_args(rest, &["--out"]);
             if repo_paths.is_empty() {
                 return Err("usage: atlas global build <repo1> [repo2 ...]".to_string());
@@ -1063,6 +1152,12 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "query" => {
+            reject_unknown_flags(
+                "global query",
+                rest,
+                &["--repo-filter", "--limit", "--graph"],
+                &["--json"],
+            )?;
             let pos = positional_args(rest, &["--repo-filter", "--limit", "--graph"]);
             let q = pos.join(" ");
             if q.trim().is_empty() {
@@ -1087,6 +1182,7 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_prs(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags("prs", args, &["--input", "--repo"], &["--json"])?;
     let Some(input_path) = flag_value(args, "--input") else {
         return Err(
             "live GitHub PR fetching via `gh` was removed (Atlas is strictly local/offline); \
@@ -1145,6 +1241,12 @@ fn cmd_prs(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_export(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags(
+        "export",
+        args,
+        &["--format", "--repo", "--out"],
+        &["--json"],
+    )?;
     let format = flag_value(args, "--format").unwrap_or_else(|| "all".to_string());
     let repo = flag_value(args, "--repo")
         .map(PathBuf::from)
@@ -1188,6 +1290,7 @@ fn cmd_hook(args: &[String]) -> Result<(), String> {
         return Err("usage: atlas hook install|uninstall|status".to_string());
     };
     let rest = &args[1..];
+    reject_unknown_flags("hook", rest, &["--repo"], &["--json"])?;
     let repo = flag_value(rest, "--repo")
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
@@ -1206,6 +1309,18 @@ fn cmd_hook(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_watch(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags(
+        "watch",
+        args,
+        &[
+            "--repo",
+            "--out",
+            "--debounce-ms",
+            "--poll-ms",
+            "--max-cycles",
+        ],
+        &["--exclude-hubs", "--force", "--json"],
+    )?;
     let pos = positional_args(
         args,
         &[
@@ -1244,6 +1359,7 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_ready(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags("ready", args, &["--repo"], &["--json"])?;
     let repo = flag_value(args, "--repo")
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
@@ -1265,6 +1381,12 @@ fn cmd_ready(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_mcp(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags(
+        "mcp",
+        args,
+        &["--repo", "--http"],
+        &["--readonly", "--read-only"],
+    )?;
     let repo = flag_value(args, "--repo")
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);

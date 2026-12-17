@@ -512,12 +512,9 @@ impl BuildSummary {
             ("repo_name", JsonValue::Str(self.repo_name.clone())),
             (
                 "repo_root",
-                JsonValue::Str(self.repo_root.to_string_lossy().into_owned()),
+                JsonValue::Str(plain_path_string(&self.repo_root)),
             ),
-            (
-                "out_dir",
-                JsonValue::Str(self.out_dir.to_string_lossy().into_owned()),
-            ),
+            ("out_dir", JsonValue::Str(plain_path_string(&self.out_dir))),
             ("file_count", JsonValue::Int(self.file_count as i64)),
             (
                 "skipped_sensitive",
@@ -845,7 +842,7 @@ impl HookStatusReport {
         JsonValue::object(vec![
             (
                 "hooks_dir",
-                JsonValue::Str(self.hooks_dir.to_string_lossy().into_owned()),
+                JsonValue::Str(plain_path_string(&self.hooks_dir)),
             ),
             ("hooks", JsonValue::Object(hooks_obj)),
             (

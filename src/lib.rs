@@ -8,6 +8,7 @@ pub mod types;
 // Track 3A: CSR Multigraph Core, Clustering, Analytics, Dedup, Shrink Guards, Query, Impact, Global
 pub mod analytics;
 pub mod build_jobs;
+pub mod build_state;
 pub mod cluster;
 pub mod dedup;
 pub mod global;

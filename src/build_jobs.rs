@@ -1,5 +1,5 @@
-//! Background build coordination, cost estimation, and cross-process single-flight
-//! build state for `atlas_build`, first-read background builds, and `atlas ready --json`.
+//! Background build coordination and cross-process single-flight locking
+//! for `atlas_build`, first-read background builds, and `atlas ready --json`.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -9,10 +9,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::detect::estimate_corpus_files;
+use crate::build_state::write_state_atomic;
+pub use crate::build_state::{
+    estimate_build, format_duration_human, last_build_duration_ms, read_build_state,
+    record_completed_build, BuildEstimate, BuildJobReport, PersistedBuildState,
+};
+use crate::detect::plain_path_string;
 use crate::hooks::{build_and_save_repo, BuildOptions, BuildSummary};
 use crate::types::now_ms;
 use crate::velum::json::JsonValue;
+use crate::velum::os_tools::run_with_deadline;
 
 /// Maximum age before a `build.lock` file is considered stale and reclaimed.
 const BUILD_LOCK_STALE_SECS: u64 = 600;
@@ -24,349 +30,160 @@ pub const MAX_BUILD_WAIT_SECS: u64 = 600;
 pub const DEFAULT_BUILD_WAIT_SECS: u64 = 20;
 
 const BUILD_LOCK_FILE: &str = "build.lock";
-const BUILD_STATE_FILE: &str = "build-state.json";
 
-/// Rough cost estimate for building a repository graph, computed from its file count.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuildEstimate {
-    pub files: usize,
-    pub seconds: u64,
-    pub memory_mb: u64,
-    pub disk_mb: u64,
-}
-
-impl BuildEstimate {
-    pub fn from_file_count(files: usize) -> Self {
-        let f = files as f64;
-        // Calibrated from a 1,845-file / ~400k-LOC workspace measurement (~163s, 687 MB RAM, 56 MB disk).
-        let seconds = (f * 0.08).ceil().max(1.0) as u64;
-        let memory_mb = (f * 0.35 + 32.0).ceil() as u64;
-        let disk_mb = (f * 0.03 + 1.0).ceil() as u64;
-        Self {
-            files,
-            seconds,
-            memory_mb,
-            disk_mb,
-        }
-    }
-
-    pub fn to_json(&self) -> JsonValue {
-        JsonValue::object(vec![
-            ("files", JsonValue::Int(self.files as i64)),
-            ("seconds", JsonValue::Int(self.seconds as i64)),
-            ("memory_mb", JsonValue::Int(self.memory_mb as i64)),
-            ("disk_mb", JsonValue::Int(self.disk_mb as i64)),
-        ])
-    }
-
-    fn from_json(v: &JsonValue) -> Self {
-        Self {
-            files: v.get("files").and_then(JsonValue::as_u64).unwrap_or(0) as usize,
-            seconds: v.get("seconds").and_then(JsonValue::as_u64).unwrap_or(1),
-            memory_mb: v.get("memory_mb").and_then(JsonValue::as_u64).unwrap_or(32),
-            disk_mb: v.get("disk_mb").and_then(JsonValue::as_u64).unwrap_or(1),
-        }
-    }
-}
-
-/// Computes a fast cost estimate for `repo_root` without reading file contents.
-pub fn estimate_build(repo_root: &Path, max_files: usize) -> Result<BuildEstimate, String> {
-    if repo_root.is_file() {
-        return Err(format!(
-            "'{}' is a file, not a directory: pass a repository or folder path",
-            repo_root.display()
-        ));
-    }
-    if !repo_root.exists() {
-        return Err(format!("path does not exist: {}", repo_root.display()));
-    }
-    if !repo_root.is_dir() {
-        return Err(format!("path is not a directory: {}", repo_root.display()));
-    }
-    let files = estimate_corpus_files(repo_root, max_files)?;
-    Ok(BuildEstimate::from_file_count(files))
-}
-
-/// Formats a duration in seconds as a short plain-English phrase (e.g. `"5 s"`, `"2 min"`).
-pub fn format_duration_human(secs: u64) -> String {
-    let s = secs.max(1);
-    if s < 60 {
-        format!("{s} s")
-    } else if s < 3600 {
-        let mins = s.div_ceil(60);
-        format!("{mins} min")
-    } else {
-        let hours = s / 3600;
-        let mins = (s % 3600).div_ceil(60);
-        if mins == 0 {
-            format!("{hours} h")
-        } else {
-            format!("{hours} h {mins} min")
-        }
-    }
-}
-
-/// Summary report stored in `build-state.json` and returned by `atlas_build` on completion.
-#[derive(Debug, Clone)]
-pub struct BuildJobReport {
-    pub files: usize,
-    pub nodes: usize,
-    pub edges: usize,
-    pub communities: usize,
-    pub seconds: u64,
-    pub skipped_sensitive: usize,
-    pub analysed_at: String,
-    pub analysed_commit: Option<String>,
-}
-
-impl BuildJobReport {
-    pub fn from_summary(summary: &BuildSummary) -> Self {
-        Self {
-            files: summary.file_count,
-            nodes: summary.node_count,
-            edges: summary.edge_count,
-            communities: summary.community_count,
-            seconds: (summary.duration_ms + 500) / 1000,
-            skipped_sensitive: summary.skipped_sensitive,
-            analysed_at: summary.analysed_at.clone(),
-            analysed_commit: summary.analysed_commit.clone(),
-        }
-    }
-
-    pub fn to_json(&self) -> JsonValue {
-        JsonValue::object(vec![
-            ("files", JsonValue::Int(self.files as i64)),
-            ("nodes", JsonValue::Int(self.nodes as i64)),
-            ("edges", JsonValue::Int(self.edges as i64)),
-            ("communities", JsonValue::Int(self.communities as i64)),
-            ("seconds", JsonValue::Int(self.seconds as i64)),
-            (
-                "skipped_sensitive",
-                JsonValue::Int(self.skipped_sensitive as i64),
-            ),
-            ("analysed_at", JsonValue::Str(self.analysed_at.clone())),
-            (
-                "analysed_commit",
-                match &self.analysed_commit {
-                    Some(sha) => JsonValue::Str(sha.clone()),
-                    None => JsonValue::Null,
-                },
-            ),
-        ])
-    }
-
-    fn from_json(v: &JsonValue) -> Option<Self> {
-        Some(Self {
-            files: v.get("files").and_then(JsonValue::as_u64)? as usize,
-            nodes: v.get("nodes").and_then(JsonValue::as_u64)? as usize,
-            edges: v.get("edges").and_then(JsonValue::as_u64)? as usize,
-            communities: v.get("communities").and_then(JsonValue::as_u64)? as usize,
-            seconds: v.get("seconds").and_then(JsonValue::as_u64)?,
-            skipped_sensitive: v
-                .get("skipped_sensitive")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0) as usize,
-            analysed_at: v
-                .get("analysed_at")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            analysed_commit: v
-                .get("analysed_commit")
-                .and_then(JsonValue::as_str)
-                .map(ToString::to_string),
-        })
-    }
-}
-
-/// On-disk build job state persisted at `<store>/build-state.json`.
-#[derive(Debug, Clone)]
-pub struct PersistedBuildState {
-    pub state: String,
-    pub pid: u32,
-    pub started_ms: i64,
-    pub finished_ms: Option<i64>,
-    pub duration_ms: Option<u64>,
-    pub estimate: BuildEstimate,
-    pub report: Option<BuildJobReport>,
-    pub error: Option<String>,
-}
-
-impl PersistedBuildState {
-    pub fn elapsed_seconds(&self) -> u64 {
-        let end = self.finished_ms.unwrap_or_else(now_ms);
-        (end.saturating_sub(self.started_ms).max(0) as u64) / 1000
-    }
-
-    fn to_json(&self) -> JsonValue {
-        JsonValue::object(vec![
-            ("state", JsonValue::Str(self.state.clone())),
-            ("pid", JsonValue::Int(self.pid as i64)),
-            ("started_ms", JsonValue::Int(self.started_ms)),
-            (
-                "finished_ms",
-                match self.finished_ms {
-                    Some(v) => JsonValue::Int(v),
-                    None => JsonValue::Null,
-                },
-            ),
-            (
-                "duration_ms",
-                match self.duration_ms {
-                    Some(v) => JsonValue::Int(v as i64),
-                    None => JsonValue::Null,
-                },
-            ),
-            ("estimate", self.estimate.to_json()),
-            (
-                "report",
-                match &self.report {
-                    Some(r) => r.to_json(),
-                    None => JsonValue::Null,
-                },
-            ),
-            (
-                "error",
-                match &self.error {
-                    Some(e) => JsonValue::Str(e.clone()),
-                    None => JsonValue::Null,
-                },
-            ),
-        ])
-    }
-
-    fn from_json(v: &JsonValue) -> Option<Self> {
-        let state = v.get("state").and_then(JsonValue::as_str)?.to_string();
-        let pid = v.get("pid").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
-        let started_ms = v.get("started_ms").and_then(JsonValue::as_i64).unwrap_or(0);
-        let finished_ms = v.get("finished_ms").and_then(JsonValue::as_i64);
-        let duration_ms = v.get("duration_ms").and_then(JsonValue::as_u64);
-        let estimate = v
-            .get("estimate")
-            .map(BuildEstimate::from_json)
-            .unwrap_or_else(|| BuildEstimate::from_file_count(0));
-        let report = v.get("report").and_then(BuildJobReport::from_json);
-        let error = v
-            .get("error")
-            .and_then(JsonValue::as_str)
-            .map(ToString::to_string);
-        Some(Self {
-            state,
-            pid,
-            started_ms,
-            finished_ms,
-            duration_ms,
-            estimate,
-            report,
-            error,
-        })
-    }
-}
-
-fn write_state_atomic(store: &Path, state: &PersistedBuildState) {
-    let _ = fs::create_dir_all(store);
-    let target = store.join(BUILD_STATE_FILE);
-    let tmp = store.join(format!(
-        "{BUILD_STATE_FILE}.tmp-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
-    let payload = state.to_json().to_json_string();
-    if fs::write(&tmp, payload.as_bytes()).is_ok() {
-        for attempt in 0..5u8 {
-            if fs::rename(&tmp, &target).is_ok() {
-                return;
-            }
-            if attempt < 4 {
-                thread::sleep(Duration::from_millis(25 * (attempt as u64 + 1)));
+fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(lock_path).ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.trim().strip_prefix("pid=") {
+            if let Ok(pid) = rest.trim().parse::<u32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
             }
         }
-        let _ = fs::write(&target, payload.as_bytes());
-        let _ = fs::remove_file(&tmp);
+    }
+    None
+}
+
+/// Checks whether OS process `pid` is currently alive (`Some(true)` = alive, `Some(false)` = dead,
+/// `None` = could not determine).
+fn is_pid_alive(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return Some(false);
+    }
+    if pid == std::process::id() {
+        return Some(true);
+    }
+    #[cfg(unix)]
+    {
+        let proc_root = Path::new("/proc");
+        if proc_root.is_dir() {
+            return Some(proc_root.join(pid.to_string()).exists());
+        }
+        let pid_str = pid.to_string();
+        let out = run_with_deadline(
+            "kill",
+            &["-0", &pid_str],
+            None,
+            Duration::from_secs(2),
+            512,
+            &[],
+        )
+        .ok()?;
+        if out.timed_out {
+            return None;
+        }
+        if out.exit_code == 0 {
+            return Some(true);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if stderr.contains("operation not permitted") || stderr.contains("eperm") {
+            return Some(true);
+        }
+        Some(false)
+    }
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "try {{ [void][System.Diagnostics.Process]::GetProcessById({pid}); exit 0 }} catch {{ exit 1 }}"
+        );
+        let out = run_with_deadline(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", &script],
+            None,
+            Duration::from_secs(4),
+            512,
+            &[],
+        )
+        .ok()?;
+        if out.timed_out {
+            return None;
+        }
+        Some(out.exit_code == 0)
     }
 }
 
-/// Records a completed CLI/inline build into `<store>/build-state.json` so subsequent
-/// reads know how fast the last build was and clear any prior failure state.
-pub fn record_completed_build(store: &Path, summary: &BuildSummary) {
-    let now = now_ms();
-    let started = now.saturating_sub(summary.duration_ms as i64);
-    let state = PersistedBuildState {
-        state: "done".to_string(),
-        pid: std::process::id(),
-        started_ms: started,
-        finished_ms: Some(now),
-        duration_ms: Some(summary.duration_ms),
-        estimate: BuildEstimate::from_file_count(summary.file_count),
-        report: Some(BuildJobReport::from_summary(summary)),
-        error: None,
-    };
-    write_state_atomic(store, &state);
-}
-
-/// Returns `true` if `build.lock` exists and is younger than `BUILD_LOCK_STALE_SECS`.
+/// Returns `true` if `build.lock` exists, is younger than `BUILD_LOCK_STALE_SECS`,
+/// and its recorded owner PID is still alive (or actively holds the lock handle on Windows).
 pub fn is_build_lock_active(store: &Path) -> bool {
     let lock = store.join(BUILD_LOCK_FILE);
     let Ok(meta) = fs::metadata(&lock) else {
         return false;
     };
-    meta.modified()
+    let within_window = meta
+        .modified()
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .map(|age| age.as_secs() <= BUILD_LOCK_STALE_SECS)
-        .unwrap_or(true)
-}
-
-/// Reads `<store>/build-state.json`, ignoring a stale `"running"` entry whose lock expired.
-pub fn read_build_state(store: &Path) -> Option<PersistedBuildState> {
-    let raw = fs::read_to_string(store.join(BUILD_STATE_FILE)).ok()?;
-    let val = JsonValue::parse(&raw).ok()?;
-    let parsed = PersistedBuildState::from_json(&val)?;
-    if parsed.state == "running" && !is_build_lock_active(store) {
-        return None;
+        .unwrap_or(true);
+    if !within_window {
+        return false;
     }
-    Some(parsed)
-}
 
-/// Returns the last completed build duration in milliseconds, if recorded.
-pub fn last_build_duration_ms(store: &Path) -> Option<u64> {
-    let st = read_build_state(store)?;
-    if st.state == "done" {
-        st.duration_ms
-    } else {
-        None
+    #[cfg(windows)]
+    {
+        // Fast zero-subprocess check: if a live process holds `build.lock` with `FILE_SHARE_READ`,
+        // opening for write fails immediately with `ERROR_SHARING_VIOLATION` (os error 32).
+        if let Err(err) = OpenOptions::new().write(true).open(&lock) {
+            if err.raw_os_error() == Some(32) {
+                return true;
+            }
+        }
     }
+
+    if let Some(pid) = parse_lock_pid(&lock) {
+        if let Some(alive) = is_pid_alive(pid) {
+            return alive;
+        }
+    }
+    true
 }
 
 struct BuildLockGuard {
+    #[cfg(windows)]
+    _file: Option<fs::File>,
     path: PathBuf,
 }
 
 impl BuildLockGuard {
+    fn open_exclusive_new(lock_path: &Path) -> std::io::Result<fs::File> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Allow readers (to inspect `pid=`), deny concurrent writers/deletes while alive.
+            opts.share_mode(0x1);
+        }
+        opts.open(lock_path)
+    }
+
     fn try_acquire(store: &Path) -> Result<Option<Self>, String> {
         fs::create_dir_all(store)
             .map_err(|e| format!("create store dir {}: {e}", store.display()))?;
         let lock_path = store.join(BUILD_LOCK_FILE);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
+        match Self::open_exclusive_new(&lock_path) {
             Ok(mut f) => {
                 let _ = writeln!(f, "pid={}\nts_ms={}", std::process::id(), now_ms());
-                Ok(Some(Self { path: lock_path }))
+                let _ = f.flush();
+                Ok(Some(Self {
+                    #[cfg(windows)]
+                    _file: Some(f),
+                    path: lock_path,
+                }))
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !is_build_lock_active(store) {
                     let _ = fs::remove_file(&lock_path);
-                    match OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&lock_path)
-                    {
+                    match Self::open_exclusive_new(&lock_path) {
                         Ok(mut f) => {
                             let _ = writeln!(f, "pid={}\nts_ms={}", std::process::id(), now_ms());
-                            Ok(Some(Self { path: lock_path }))
+                            let _ = f.flush();
+                            Ok(Some(Self {
+                                #[cfg(windows)]
+                                _file: Some(f),
+                                path: lock_path,
+                            }))
                         }
                         Err(_) => Ok(None),
                     }
@@ -381,6 +198,10 @@ impl BuildLockGuard {
 
 impl Drop for BuildLockGuard {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            self._file = None;
+        }
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -529,8 +350,8 @@ impl BuildCoordinator {
         wait_seconds: u64,
         force: bool,
     ) -> (JsonValue, bool) {
-        let project_str = root.to_string_lossy().into_owned();
-        let store_str = store.to_string_lossy().into_owned();
+        let project_str = plain_path_string(root);
+        let store_str = plain_path_string(store);
 
         if let Err(err) = self.start_background(root, store, estimate.clone(), force) {
             return (

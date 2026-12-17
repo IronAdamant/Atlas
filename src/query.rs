@@ -818,6 +818,9 @@ pub fn query_subgraph(
             if !result.edge_ids.is_empty() {
                 result.edge_ids.pop();
                 result.truncated = true;
+            } else if !result.blocked_hubs.is_empty() {
+                result.blocked_hubs.pop();
+                result.truncated = true;
             } else if result.node_ids.len() > 1 {
                 if let Some(removed) = result.node_ids.pop() {
                     result.seed_ids.retain(|&id| id != removed);
@@ -1577,5 +1580,20 @@ mod tests {
         assert!(seeds
             .iter()
             .any(|v| v.as_str() == Some("rust::src/mesh.rs::QuadMesh_subdivide")));
+
+        // 4. Tight `max_chars` (500) trims `expansion_stopped_at_hubs` so output stays <= 500.
+        let mut hub_graph = g.clone();
+        for node in &mut hub_graph.nodes {
+            if node.label.starts_with("subdiv_helper_") {
+                node.is_god_node = true;
+            }
+        }
+        let tight = query_subgraph(&hub_graph, "subdivide", 24, 500, true);
+        let tight_compact = tight.to_compact_json_string(&hub_graph);
+        assert!(
+            tight_compact.len() <= 500,
+            "tight max_chars 500 was exceeded ({} bytes): {tight_compact}",
+            tight_compact.len()
+        );
     }
 }

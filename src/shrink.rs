@@ -217,7 +217,16 @@ pub fn safe_save_graph(
     Ok(backup_path)
 }
 
-/// Tier-scoped unit merge: updating `tier` (e.g. `"ast"`) NEVER wipes units from other tiers (e.g. `"semantic"`).
+fn is_code_extraction_tier(tier: &str) -> bool {
+    matches!(tier, "line_heuristics" | "ast")
+}
+
+fn tiers_match(a: &str, b: &str) -> bool {
+    a == b || (is_code_extraction_tier(a) && is_code_extraction_tier(b))
+}
+
+/// Tier-scoped unit merge: updating `tier` (e.g. `"line_heuristics"` or legacy `"ast"`)
+/// NEVER wipes units from other tiers (e.g. `"semantic"`).
 pub fn merge_tier_units(
     existing: &[ExtractedUnit],
     incoming: &[ExtractedUnit],
@@ -228,8 +237,8 @@ pub fn merge_tier_units(
     let mut merged: Vec<ExtractedUnit> = Vec::with_capacity(existing.len() + incoming.len());
 
     for unit in existing {
-        if unit.tier != tier {
-            // Strictly preserve all other tiers (e.g. semantic tier untouched by AST update).
+        if !tiers_match(&unit.tier, tier) {
+            // Strictly preserve all other tiers (e.g. semantic tier untouched by code update).
             merged.push(unit.clone());
             continue;
         }
@@ -267,7 +276,7 @@ fn node_tier(node: &AtlasNode) -> &str {
     ) {
         "semantic"
     } else {
-        "ast"
+        "line_heuristics"
     }
 }
 
@@ -372,13 +381,15 @@ pub fn merge_graph_incremental(
                 .map(|v| v == "true")
                 .unwrap_or(false);
 
-        if ptier != tier {
+        if !tiers_match(ptier, tier) {
             preserved_semantic_nodes += 1;
             nodes_by_canon.insert(prev_node.canonical_id.clone(), prev_node.clone());
         } else if is_protected {
             protected_nodes_kept += 1;
             nodes_by_canon.insert(prev_node.canonical_id.clone(), prev_node.clone());
-        } else if tier == "ast" && has_independent_semantic_evidence(prev, idx as u32) {
+        } else if is_code_extraction_tier(tier)
+            && has_independent_semantic_evidence(prev, idx as u32)
+        {
             let mut ghost = prev_node.clone();
             ghost
                 .metadata
@@ -391,7 +402,7 @@ pub fn merge_graph_incremental(
     // 3. Detect unverified per-file shrink for auto-requeue.
     let mut prev_file_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for node in &prev.nodes {
-        if !node.source_file.is_empty() && node_tier(node) == tier {
+        if !node.source_file.is_empty() && tiers_match(node_tier(node), tier) {
             *prev_file_counts
                 .entry(node.source_file.as_str())
                 .or_insert(0) += 1;
@@ -693,5 +704,29 @@ mod tests {
         assert!(merged_units
             .iter()
             .any(|u| u.tier == "ast" && u.nodes[0].label == "new_fn"));
+
+        // New "line_heuristics" tier folds ghosts and replaces legacy "ast" units cleanly.
+        let mut lh_u = mk_unit(
+            "line_heuristics",
+            "src/core.rs",
+            &["alpha", "beta", "gamma", "delta"],
+            NodeKind::Function,
+        );
+        lh_u.nodes[1].rationale = Some("Keep rationale across heuristic rebuilds".to_string());
+        let prev_lh = build_graph("demo", &[lh_u]);
+        let next_lh = build_graph(
+            "demo",
+            &[mk_unit(
+                "line_heuristics",
+                "src/core.rs",
+                &["alpha"],
+                NodeKind::Function,
+            )],
+        );
+        let res_lh =
+            merge_graph_incremental(&prev_lh, &next_lh, "line_heuristics", &HashSet::new());
+        assert_eq!(res_lh.folded_ast_ghosts, 1);
+        assert!(res_lh.graph.id_to_idx.contains_key("src/core.rs::beta"));
+        assert_eq!(res_lh.requeue_files, vec!["src/core.rs".to_string()]);
     }
 }

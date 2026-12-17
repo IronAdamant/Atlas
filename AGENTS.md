@@ -17,7 +17,7 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 ## Architecture & Module Map
 
 ### Binaries & Library Root (`src/`)
-- `src/lib.rs` - Library root (`#![forbid(unsafe_code)]`), exposes `velum`, `types`, and all 25 Atlas modules.
+- `src/lib.rs` - Library root (`#![forbid(unsafe_code)]`), exposes `velum`, `types`, and all 26 Atlas modules.
 - `src/main.rs` - `atlas` CLI binary entrypoint (`#![forbid(unsafe_code)]`).
 - `src/bin/atlas_mcp.rs` - `atlas-mcp` MCP stdio / optional HTTP server binary (`#![forbid(unsafe_code)]`).
 
@@ -27,7 +27,7 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 ### Core Graph, Clustering, Analytics, Dedup, Shrink, Query & Global (`src/`)
 - `src/types.rs` - `GRAPH_SCHEMA_VERSION = 1`, `VELUM_EXPECTED_STAMP`, `Confidence` (`Extracted`/`Inferred`/`Ambiguous`), 29 `NodeKind` variants, `AtlasNode`, `AtlasEdge`, `Hyperedge`, `CommunityInfo`, `AtlasGraph`, `ExtractedUnit`, `DiffImpactReport`.
 - `src/graph.rs` - `u32` CSR multigraph builder, deterministic node/edge ordering, atomic `b"ATLS"` + CRC32C binary codec (`encode_atlas_bin`, `save_atlas_bin`, `load_atlas_bin`), canonical JSON codec, `atomic_write_bytes`.
-- `src/build_jobs.rs` - Build cost estimation (`files`, `seconds`, `memory_mb`, `disk_mb`), cross-process single-flight `build.lock` / `build-state.json`, `BuildCoordinator`, and `atlas_build` / first-read background build lifecycle.
+- `src/build_jobs.rs` & `src/build_state.rs` - Build cost estimation (`files`, `seconds`, `memory_mb`, `disk_mb`), PID-liveness-checked cross-process single-flight `build.lock` / `build-state.json`, `BuildCoordinator`, and `atlas_build` / first-read background build lifecycle.
 - `src/cluster.rs` - Deterministic Leiden + integer-indexed Louvain (`0.5x` `AMBIGUOUS` edge attenuation, `--exclude-hubs`, internally connected refinement, 2-pass oversized/low-cohesion splitting, 64-bit XOR topology hashing, greedy 1-to-1 max-Jaccard cross-build ID stability, `.sig` strict-majority `SigLabelCache`).
 - `src/analytics.rs` - Thread-scoped `std::thread::scope` CSR Brandes betweenness (`BRANDES_EXACT_LIMIT = 1000`, `BRANDES_PIVOT_SAMPLES = 100`), God Nodes, `find_surprising_connections`, 5-family round-robin `generate_questions`.
 - `src/dedup.rs` - 3-tier deduplication (Stage 0 exact ID, Pass 1 NFKC+casefold exact label entropy `>= 2.5`, Pass 2 128-perm Mersenne-prime MinHash/LSH + Jaro-Winkler + Damerau-Levenshtein + `+5.0` same-community boost, Pass 3 optional tie-breaker) with ALL 6 fail-closed guards enforced over full Union-Find component pair closure (`check_component_merge_guards`) + acronym-CamelCase splitting.
@@ -55,7 +55,7 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 - `src/prs.rs` - Pure-data offline `analyze_pr_conflicts` (zero `gh` or network calls).
 - `src/mcp.rs` - `AtlasMcpHandler` (15 tools incl. `atlas_build`, 6 resources, `ATLAS_MEM_HARNESS_MODE=1` zero-overlap guard, 8-project LRU cache, first-read background build, `behind_commits`/`analysed_at`/`analysed_commit`, compact JSON + `<stored-data>` fencing, stdio + optional `--http <addr>` loopback-guarded transport).
 - `src/cli.rs` - 20 CLI subcommands (each handling `--help` without side effects; `build` refuses single files) + extended `ready --json` (`state`, `behind_commits`, `analysed_at`, `analysed_commit`, `fix`, `fix_shell`, `build`, `hooks`, `tool_ledger`).
-- `tests/` - `zero_deps.rs` (3), `velum_copy.rs` (1), `npm_versions.rs` (1), `integration.rs` (7), `end_to_end.rs` (6), `adversarial_samples.rs` (8).
+- `tests/` - `zero_deps.rs` (3), `velum_copy.rs` (1), `npm_versions.rs` (1), `integration.rs` (7), `end_to_end.rs` (7), `adversarial_samples.rs` (8).
 
 ## Hard Invariants
 
@@ -90,7 +90,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Verified receipt: `146/146` tests green (`120` unit + `8` adversarial + `6` end-to-end + `7` integration + `1` `npm_versions` + `1` `velum_copy` + `3` `zero_deps`), `0` clippy warnings (Windows + Linux), `Cargo.lock == 1` package.
+Verified receipt: `147/147` tests green (`120` unit + `8` adversarial + `7` end-to-end + `7` integration + `1` `npm_versions` + `1` `velum_copy` + `3` `zero_deps`), `0` clippy warnings (Windows + Linux), `Cargo.lock == 1` package.
 
 ## Gotchas & Safety Notes
 

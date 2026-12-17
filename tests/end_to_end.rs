@@ -777,3 +777,107 @@ fn behind_head_reports_staleness_or_refreshes_inline_and_honest_flags_hold() {
         "unknown target CLI must exit non-zero"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Unknown CLI flags are rejected (never trigger a build) + dead-PID lock recovery
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_cli_flags_are_refused_without_building_and_dead_pid_lock_is_reclaimed() {
+    let scratch = Scratch::new("flags-and-lock");
+    scratch.two_commit_repo();
+    let repo = path_str(&scratch.repo());
+
+    let victim = scratch.root.join("victim.txt");
+    fs::write(&victim, VICTIM_TEXT).expect("write victim");
+    let output_flag = format!("--output={}", path_str(&victim));
+
+    // Unknown flags on build/refresh/watch/ready must exit non-zero and write nothing.
+    for args in [
+        vec!["build", output_flag.as_str()],
+        vec!["build", "--upload-pack=whoami"],
+        vec!["build", "-c"],
+        vec!["build", "--version"],
+        vec!["build", repo.as_str(), "--low-priority"],
+        vec!["refresh", repo.as_str(), "--unknown-flag"],
+        vec!["watch", repo.as_str(), "--unknown-flag"],
+        vec!["ready", "--repo", repo.as_str(), "--unknown-flag"],
+    ] {
+        let out = scratch.atlas(&args);
+        assert!(
+            !out.status.success(),
+            "atlas {args:?} must fail on unknown flag, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unknown flag"),
+            "atlas {args:?} must report unknown flag, stderr={stderr}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&victim).expect("victim"), VICTIM_TEXT);
+    assert_eq!(
+        fs::read_dir(scratch.store()).unwrap().flatten().count(),
+        0,
+        "unknown flags must not create any store artifacts"
+    );
+
+    // Dead-PID build.lock / build-state.json must be reclaimed immediately (not wedged 600s).
+    let ready_missing = scratch.atlas(&["ready", "--repo", &repo, "--json"]);
+    assert_ok(&ready_missing, "ready missing");
+    let rj = JsonValue::parse(&String::from_utf8_lossy(&ready_missing.stdout)).unwrap();
+    let repo_root_str = rj.get("repo_root").and_then(JsonValue::as_str).unwrap();
+    assert!(
+        !repo_root_str.starts_with(r"\\?\"),
+        "user-facing repo_root must not expose Windows verbatim prefix: {repo_root_str}"
+    );
+    let store_dir = PathBuf::from(rj.get("atlas_dir").and_then(JsonValue::as_str).unwrap());
+    fs::create_dir_all(&store_dir).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    fs::write(
+        store_dir.join("build.lock"),
+        format!("pid=999999\nts_ms={now_ms}\n"),
+    )
+    .unwrap();
+    fs::write(
+        store_dir.join("build-state.json"),
+        format!(
+            r#"{{"state":"running","pid":999999,"started_ms":{now_ms},"finished_ms":null,"duration_ms":null,"estimate":{{"files":2,"seconds":1,"memory_mb":33,"disk_mb":2}},"report":null,"error":null}}"#
+        ),
+    )
+    .unwrap();
+
+    // `ready --json` must see the dead PID lock is inactive (state = missing, not building).
+    let ready_after_dead = scratch.atlas(&["ready", "--repo", &repo, "--json"]);
+    assert_ok(&ready_after_dead, "ready after dead lock");
+    let rj_dead = JsonValue::parse(&String::from_utf8_lossy(&ready_after_dead.stdout)).unwrap();
+    assert_eq!(
+        rj_dead.get("state").and_then(JsonValue::as_str),
+        Some("missing"),
+        "dead-PID build.lock must not wedge ready --json in building state: {rj_dead:?}"
+    );
+
+    // `atlas_build` must immediately reclaim the dead lock and complete cleanly with plain paths.
+    let answers = scratch.mcp(
+        &[],
+        &[(
+            "atlas_build",
+            obj(vec![("wait_seconds", JsonValue::Int(20))]),
+        )],
+    );
+    let (build_text, build_err) = answer_text(&answers[0]);
+    assert!(
+        !build_err,
+        "atlas_build failed after dead lock: {build_text}"
+    );
+    let bj = JsonValue::parse(&build_text).unwrap();
+    assert_eq!(bj.get("state").and_then(JsonValue::as_str), Some("done"));
+    let project_str = bj.get("project").and_then(JsonValue::as_str).unwrap();
+    assert!(
+        !project_str.starts_with(r"\\?\"),
+        "atlas_build.project must not expose Windows verbatim prefix: {project_str}"
+    );
+}

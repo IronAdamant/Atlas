@@ -19,7 +19,7 @@ use crate::build_jobs::{
     CHEAP_REBUILD_THRESHOLD_MS, DEFAULT_BUILD_WAIT_SECS, MAX_BUILD_WAIT_SECS,
 };
 use crate::cli::run_export_format;
-use crate::detect::resolve_root_repo;
+use crate::detect::{plain_path_string, resolve_root_repo};
 use crate::export_report::render_graph_report;
 use crate::extract_structured::get_section;
 use crate::global::{default_global_graph_paths, global_query, load_global_graph};
@@ -307,14 +307,13 @@ impl AtlasMcpHandler {
         }
 
         // No graph exists yet for this project.
+        let plain_root = plain_path_string(root);
+        let plain_store = plain_path_string(&store);
         if self.read_only {
             return Err(ToolResult::err(
                 ErrorClass::NotFound,
                 format!(
-                    "no graph for {} (store {}); this server is read-only: run `atlas build {}`",
-                    root.display(),
-                    store.display(),
-                    root.display()
+                    "no graph for {plain_root} (store {plain_store}); this server is read-only: run `atlas build {plain_root}`"
                 ),
             ));
         }
@@ -339,8 +338,7 @@ impl AtlasMcpHandler {
                 return Err(ToolResult::err(
                     ErrorClass::Internal,
                     format!(
-                        "the last build of {} failed: {err_line}. Call atlas_build to try again.",
-                        root.display()
+                        "the last build of {plain_root} failed: {err_line}. Call atlas_build to try again."
                     ),
                 ));
             }
@@ -418,10 +416,7 @@ impl AtlasMcpHandler {
         let ledger = JsonValue::Array(graph.tool_ledger.iter().map(|e| e.to_json()).collect());
         JsonValue::object(vec![
             ("repo_name", JsonValue::Str(graph.repo_name.clone())),
-            (
-                "root_repo",
-                JsonValue::Str(root.to_string_lossy().into_owned()),
-            ),
+            ("root_repo", JsonValue::Str(plain_path_string(root))),
             (
                 "schema_version",
                 JsonValue::Int(graph.schema_version as i64),
@@ -808,7 +803,7 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             },
             ToolSpec {
                 name: "atlas_export".to_string(),
-                description: "Exports graph artifacts (report, html, gfy1, callflow, tree, wiki, obsidian, canvas, graphml, svg, cypher, or all).".to_string(),
+                description: "Call when you need to write graph artifacts to disk (report, html, gfy1, callflow, tree, wiki, obsidian, canvas, graphml, svg, cypher, or all).".to_string(),
                 input_schema: schema_obj(
                     vec![
                         ("format", prop("string", "Export format: report|html|gfy1|callflow|tree|wiki|obsidian|canvas|graphml|svg|cypher|all.")),
@@ -891,8 +886,11 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 };
                 let store = resolve_atlas_dir(&root);
                 if estimate_only {
-                    let ans =
-                        estimate_answer(&root.to_string_lossy(), &store.to_string_lossy(), &est);
+                    let ans = estimate_answer(
+                        &plain_path_string(&root),
+                        &plain_path_string(&store),
+                        &est,
+                    );
                     return ToolResult::ok(ans.to_json_string());
                 }
                 let (ans, is_err) =
@@ -1271,19 +1269,14 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                         Ok(written) => {
                             let payload = JsonValue::object(vec![
                                 ("format", JsonValue::Str(format.to_string())),
-                                (
-                                    "out_dir",
-                                    JsonValue::Str(out_dir.to_string_lossy().into_owned()),
-                                ),
+                                ("out_dir", JsonValue::Str(plain_path_string(&out_dir))),
                                 ("file_count", JsonValue::Int(written.len() as i64)),
                                 (
                                     "files",
                                     JsonValue::Array(
                                         written
                                             .into_iter()
-                                            .map(|p| {
-                                                JsonValue::Str(p.to_string_lossy().into_owned())
-                                            })
+                                            .map(|p| JsonValue::Str(plain_path_string(&p)))
                                             .collect(),
                                     ),
                                 ),
@@ -1573,9 +1566,6 @@ mod tests {
         );
         let tools = handler.tools();
         for tool in &tools {
-            if tool.name == "atlas_pr_impact" || tool.name == "atlas_export" {
-                continue;
-            }
             assert!(
                 tool.description.starts_with("Call "),
                 "tool {} description should explain when to call it: {}",

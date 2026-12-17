@@ -182,7 +182,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Verified `v0.1.0` baseline: `132/132` tests passing (`114` unit + `8` adversarial real-corpus + `6` integration + `1` `velum_copy` SHA-256 stamp + `3` zero-dependency checks), `0` clippy warnings, `Cargo.lock == 1` package.
+Verified suite: `147/147` tests passing (`120` unit + `8` adversarial + `7` end-to-end + `7` integration + `1` `npm_versions` + `1` `velum_copy` SHA-256 stamp + `3` zero-dependency checks), `0` clippy warnings (Windows + Linux), `Cargo.lock == 1` package.
 
 ### Credits & Inspiration
 
