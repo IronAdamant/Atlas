@@ -63,7 +63,7 @@ Atlas is **Mem-Harness Backend #13**: the deterministic, zero-dependency, pure-`
 2. **No unsafe code:** `#![forbid(unsafe_code)]` on `src/lib.rs`, `src/main.rs`, `src/bin/atlas_mcp.rs`.
 3. **Rust 1.83 MSRV:** Pinned via `rust-toolchain.toml` (`1.83.0`) and `Cargo.toml` (`rust-version = "1.83"`).
 4. **Verbatim Velum core:** Never edit `src/velum/*.rs`. Stamp must match `VELUM_EXPECTED_STAMP = "352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8"` (`tests/velum_copy.rs`).
-5. **Mem-Harness zero-overlap:** `ATLAS_MEM_HARNESS_MODE=1` (default-on) enforces `validate_zero_overlap` and rejects `FORBIDDEN_OVERLAP_TOOLS` with `ErrorClass::PolicyDenied`.
+5. **Mem-Harness zero-overlap:** `ATLAS_MEM_HARNESS_MODE=1` (default-on) enforces `validate_zero_overlap` so `FORBIDDEN_OVERLAP_TOOLS` are never exposed in `tools/list` (calling an unexposed tool returns JSON-RPC `-32004` `unknown tool`; direct `call_tool` calls return `ErrorClass::PolicyDenied`).
 6. **Fail-closed dedup & shrink safety:**
    - All 6 false-merge guards (`distinct_file_homonym`, `incompatible_node_kind`, `cross_language_homonym`, `low_entropy_or_short`, `version_or_numeric_suffix`, `antonym_polarity`) MUST hold across full component pair closure prior to every Union-Find merge.
    - `guard_save_graph` MUST refuse `> 40%` node drop or `> 50%` edge drop unless `force == true`.

@@ -29,6 +29,10 @@ pub const MAX_BUILD_WAIT_SECS: u64 = 600;
 /// Default `wait_seconds` for `atlas_build`.
 pub const DEFAULT_BUILD_WAIT_SECS: u64 = 20;
 
+/// Grace period (seconds) on Unix before an empty 0-byte lockfile is treated as stale.
+#[cfg(not(windows))]
+const EMPTY_LOCK_GRACE_SECS: u64 = 2;
+
 const BUILD_LOCK_FILE: &str = "build.lock";
 
 fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
@@ -36,9 +40,7 @@ fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
     for line in raw.lines() {
         if let Some(rest) = line.trim().strip_prefix("pid=") {
             if let Ok(pid) = rest.trim().parse::<u32>() {
-                if pid > 0 {
-                    return Some(pid);
-                }
+                return Some(pid);
             }
         }
     }
@@ -47,7 +49,7 @@ fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
 
 /// Checks whether OS process `pid` is currently alive (`Some(true)` = alive, `Some(false)` = dead,
 /// `None` = could not determine).
-fn is_pid_alive(pid: u32) -> Option<bool> {
+pub(crate) fn is_pid_alive(pid: u32) -> Option<bool> {
     if pid == 0 {
         return Some(false);
     }
@@ -103,40 +105,55 @@ fn is_pid_alive(pid: u32) -> Option<bool> {
     }
 }
 
-/// Returns `true` if `build.lock` exists, is younger than `BUILD_LOCK_STALE_SECS`,
-/// and its recorded owner PID is still alive (or actively holds the lock handle on Windows).
-pub fn is_build_lock_active(store: &Path) -> bool {
-    let lock = store.join(BUILD_LOCK_FILE);
-    let Ok(meta) = fs::metadata(&lock) else {
+/// Returns `true` if `lock` exists, is younger than `stale_secs`, and is actively held
+/// by a live owner process. Empty (0 B), corrupt (no `pid=`), `pid=0`, or dead-PID lockfiles
+/// are treated as inactive so they can be reclaimed immediately.
+pub(crate) fn is_lock_file_active(lock: &Path, stale_secs: u64) -> bool {
+    let Ok(meta) = fs::metadata(lock) else {
         return false;
     };
-    let within_window = meta
+    let age_secs = meta
         .modified()
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .map(|age| age.as_secs() <= BUILD_LOCK_STALE_SECS)
-        .unwrap_or(true);
-    if !within_window {
+        .map(|age| age.as_secs())
+        .unwrap_or(0);
+    if age_secs > stale_secs {
         return false;
     }
 
     #[cfg(windows)]
     {
-        // Fast zero-subprocess check: if a live process holds `build.lock` with `FILE_SHARE_READ`,
+        // Fast zero-subprocess check: if a live process holds `lock` with `FILE_SHARE_READ`,
         // opening for write fails immediately with `ERROR_SHARING_VIOLATION` (os error 32).
-        if let Err(err) = OpenOptions::new().write(true).open(&lock) {
+        if let Err(err) = OpenOptions::new().write(true).open(lock) {
             if err.raw_os_error() == Some(32) {
                 return true;
             }
         }
     }
 
-    if let Some(pid) = parse_lock_pid(&lock) {
-        if let Some(alive) = is_pid_alive(pid) {
-            return alive;
+    match parse_lock_pid(lock) {
+        Some(pid) => is_pid_alive(pid).unwrap_or(false),
+        None => {
+            #[cfg(windows)]
+            {
+                // Write-open succeeded above (no live lock handle) and no valid `pid=` is present.
+                false
+            }
+            #[cfg(not(windows))]
+            {
+                // Brief creation grace only for a brand-new 0-byte file mid-write on Unix.
+                meta.len() == 0 && age_secs < EMPTY_LOCK_GRACE_SECS
+            }
         }
     }
-    true
+}
+
+/// Returns `true` if `build.lock` exists, is younger than `BUILD_LOCK_STALE_SECS`,
+/// and its recorded owner PID is still alive (or actively holds the lock handle on Windows).
+pub fn is_build_lock_active(store: &Path) -> bool {
+    is_lock_file_active(&store.join(BUILD_LOCK_FILE), BUILD_LOCK_STALE_SECS)
 }
 
 struct BuildLockGuard {

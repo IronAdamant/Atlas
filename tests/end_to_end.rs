@@ -731,13 +731,47 @@ fn behind_head_reports_staleness_or_refreshes_inline_and_honest_flags_hold() {
         Some(old_sha.as_str())
     );
 
-    // 2. Read-only server cannot rebuild, so it answers from old graph WITH behind_commits.
-    let ro = scratch.mcp(&["--readonly"], &[("atlas_graph_stats", obj(vec![]))]);
+    // 2. Read-only server cannot rebuild, so it answers from old graph WITH behind_commits,
+    //    and `atlas_query_subgraph` still respects tight `max_chars` with behind metadata appended.
+    let ro = scratch.mcp(
+        &["--readonly"],
+        &[
+            ("atlas_graph_stats", obj(vec![])),
+            (
+                "atlas_query_subgraph",
+                obj(vec![
+                    ("query", s("alpha")),
+                    ("max_chars", JsonValue::Int(500)),
+                ]),
+            ),
+        ],
+    );
     let (ro_text, ro_err) = answer_text(&ro[0]);
     assert!(!ro_err, "readonly stats failed: {ro_text}");
     assert!(
         ro_text.contains("\"behind_commits\":1") && ro_text.contains(&old_sha),
         "readonly answer behind HEAD must include behind_commits and analysed_commit: {ro_text}"
+    );
+    assert!(
+        !ro_text.contains(r"\\?\") && !ro_text.contains(r"\\\\?\\"),
+        "atlas_graph_stats must not expose Windows verbatim prefix: {ro_text}"
+    );
+    let (ro_sub, ro_sub_err) = answer_text(&ro[1]);
+    assert!(!ro_sub_err, "readonly query_subgraph failed: {ro_sub}");
+    let sub_json_str = ro_sub
+        .lines()
+        .find(|l| l.trim_start().starts_with('{'))
+        .expect("fenced query_subgraph payload contains compact JSON line");
+    assert!(
+        sub_json_str.len() <= 500,
+        "behind-HEAD query_subgraph must stay within max_chars=500, got {} bytes: {sub_json_str}",
+        sub_json_str.len()
+    );
+    let sub_json = JsonValue::parse(sub_json_str).expect("valid compact subgraph JSON");
+    assert_eq!(
+        sub_json.get("behind_commits").and_then(JsonValue::as_i64),
+        Some(1),
+        "behind-HEAD query_subgraph must include behind_commits=1: {sub_json_str}"
     );
 
     // 3. Read-write server refreshes inline because this small repo builds in <5s.
@@ -802,6 +836,7 @@ fn unknown_cli_flags_are_refused_without_building_and_dead_pid_lock_is_reclaimed
         vec!["refresh", repo.as_str(), "--unknown-flag"],
         vec!["watch", repo.as_str(), "--unknown-flag"],
         vec!["ready", "--repo", repo.as_str(), "--unknown-flag"],
+        vec!["version", "--bad"],
     ] {
         let out = scratch.atlas(&args);
         assert!(
@@ -838,11 +873,6 @@ fn unknown_cli_flags_are_refused_without_building_and_dead_pid_lock_is_reclaimed
         .unwrap()
         .as_millis() as i64;
     fs::write(
-        store_dir.join("build.lock"),
-        format!("pid=999999\nts_ms={now_ms}\n"),
-    )
-    .unwrap();
-    fs::write(
         store_dir.join("build-state.json"),
         format!(
             r#"{{"state":"running","pid":999999,"started_ms":{now_ms},"finished_ms":null,"duration_ms":null,"estimate":{{"files":2,"seconds":1,"memory_mb":33,"disk_mb":2}},"report":null,"error":null}}"#
@@ -850,17 +880,46 @@ fn unknown_cli_flags_are_refused_without_building_and_dead_pid_lock_is_reclaimed
     )
     .unwrap();
 
-    // `ready --json` must see the dead PID lock is inactive (state = missing, not building).
-    let ready_after_dead = scratch.atlas(&["ready", "--repo", &repo, "--json"]);
-    assert_ok(&ready_after_dead, "ready after dead lock");
-    let rj_dead = JsonValue::parse(&String::from_utf8_lossy(&ready_after_dead.stdout)).unwrap();
+    // Empty, corrupt, pid=0, and dead-PID build.lock files must all report state=missing (not wedged).
+    for (case, content) in [
+        ("empty", String::new()),
+        ("corrupt", "not-a-pid-file\n".to_string()),
+        ("pid_zero", format!("pid=0\nts_ms={now_ms}\n")),
+        ("dead_pid", format!("pid=999999\nts_ms={now_ms}\n")),
+    ] {
+        fs::write(store_dir.join("build.lock"), &content).unwrap();
+        let ready_out = scratch.atlas(&["ready", "--repo", &repo, "--json"]);
+        assert_ok(&ready_out, &format!("ready after {case} lock"));
+        let rj_case = JsonValue::parse(&String::from_utf8_lossy(&ready_out.stdout)).unwrap();
+        assert_eq!(
+            rj_case.get("state").and_then(JsonValue::as_str),
+            Some("missing"),
+            "{case} build.lock must not wedge ready --json in building state: {rj_case:?}"
+        );
+    }
+
+    // A live owner PID in build.lock must still be treated as active (state = building).
+    let live_pid = std::process::id();
+    fs::write(
+        store_dir.join("build.lock"),
+        format!("pid={live_pid}\nts_ms={now_ms}\n"),
+    )
+    .unwrap();
+    let ready_live = scratch.atlas(&["ready", "--repo", &repo, "--json"]);
+    assert_ok(&ready_live, "ready with live lock");
+    let rj_live = JsonValue::parse(&String::from_utf8_lossy(&ready_live.stdout)).unwrap();
     assert_eq!(
-        rj_dead.get("state").and_then(JsonValue::as_str),
-        Some("missing"),
-        "dead-PID build.lock must not wedge ready --json in building state: {rj_dead:?}"
+        rj_live.get("state").and_then(JsonValue::as_str),
+        Some("building"),
+        "live-PID build.lock must report building: {rj_live:?}"
     );
 
-    // `atlas_build` must immediately reclaim the dead lock and complete cleanly with plain paths.
+    // Restore dead-PID lock; `atlas_build` must immediately reclaim it and complete cleanly.
+    fs::write(
+        store_dir.join("build.lock"),
+        format!("pid=999999\nts_ms={now_ms}\n"),
+    )
+    .unwrap();
     let answers = scratch.mcp(
         &[],
         &[(
@@ -879,5 +938,41 @@ fn unknown_cli_flags_are_refused_without_building_and_dead_pid_lock_is_reclaimed
     assert!(
         !project_str.starts_with(r"\\?\"),
         "atlas_build.project must not expose Windows verbatim prefix: {project_str}"
+    );
+
+    // Dead-PID refresh.lock must also be reclaimed immediately by `atlas refresh`.
+    fs::write(
+        store_dir.join("refresh.lock"),
+        format!("pid=999999\nts_ms={now_ms}\n"),
+    )
+    .unwrap();
+    let refresh_out = scratch.atlas(&["refresh", &repo, "--json"]);
+    assert_ok(&refresh_out, "refresh reclaiming dead lock");
+    let refresh_stdout = String::from_utf8_lossy(&refresh_out.stdout);
+    let rref = JsonValue::parse(&refresh_stdout).unwrap();
+    assert_eq!(
+        rref.get("skipped").and_then(JsonValue::as_bool),
+        Some(false),
+        "dead-PID refresh.lock must be reclaimed, not skipped: {refresh_stdout}"
+    );
+    assert!(
+        !refresh_stdout.contains(r"\\?\") && !refresh_stdout.contains(r"\\\\?\\"),
+        "refresh --json must not expose Windows verbatim prefix: {refresh_stdout}"
+    );
+
+    // Rebuilding creates a backup_path, and `atlas export --json` emits out_dir/files; neither may leak `\\?\`.
+    let rebuild_out = scratch.atlas(&["build", &repo, "--json"]);
+    assert_ok(&rebuild_out, "second build with backup");
+    let rebuild_stdout = String::from_utf8_lossy(&rebuild_out.stdout);
+    assert!(
+        !rebuild_stdout.contains(r"\\?\") && !rebuild_stdout.contains(r"\\\\?\\"),
+        "build --json (with backup_path) must not expose Windows verbatim prefix: {rebuild_stdout}"
+    );
+    let export_out = scratch.atlas(&["export", "--format", "svg", "--repo", &repo, "--json"]);
+    assert_ok(&export_out, "export svg --json");
+    let export_stdout = String::from_utf8_lossy(&export_out.stdout);
+    assert!(
+        !export_stdout.contains(r"\\?\") && !export_stdout.contains(r"\\\\?\\"),
+        "export --json must not expose Windows verbatim prefix: {export_stdout}"
     );
 }

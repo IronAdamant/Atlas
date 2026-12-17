@@ -456,7 +456,7 @@ pub fn check_staleness(repo_root: &Path, graph_path: &Path) -> StalenessReport {
         graph_exists,
         built_at_ms,
         head_moved_at_ms: head_mtime.map(|(_, ms)| ms),
-        head_log_path: head_path.map(|p| p.to_string_lossy().into_owned()),
+        head_log_path: head_path.map(|p| plain_path_string(&p)),
         check_duration_us: start.elapsed().as_micros() as u64,
     }
 }
@@ -532,7 +532,7 @@ impl BuildSummary {
             (
                 "backup_path",
                 match &self.backup_path {
-                    Some(p) => JsonValue::Str(p.to_string_lossy().into_owned()),
+                    Some(p) => JsonValue::Str(plain_path_string(p)),
                     None => JsonValue::Null,
                 },
             ),
@@ -707,45 +707,49 @@ impl RefreshOutcome {
 }
 
 struct SingleFlightLock {
+    #[cfg(windows)]
+    _file: Option<fs::File>,
     path: PathBuf,
 }
 
 impl SingleFlightLock {
+    fn open_exclusive_new(lock_path: &Path) -> std::io::Result<fs::File> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0x1);
+        }
+        opts.open(lock_path)
+    }
+
     fn try_acquire(lock_path: &Path) -> Result<Option<Self>, String> {
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create lock parent {}: {e}", parent.display()))?;
         }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
+        match Self::open_exclusive_new(lock_path) {
             Ok(mut file) => {
                 let _ = writeln!(file, "pid={}\nts_ms={}", std::process::id(), now_ms());
+                let _ = file.flush();
                 Ok(Some(Self {
+                    #[cfg(windows)]
+                    _file: Some(file),
                     path: lock_path.to_path_buf(),
                 }))
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Reclaim stale lock older than SINGLE_FLIGHT_STALE_SECS (600s).
-                let is_stale = fs::metadata(lock_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| SystemTime::now().duration_since(t).ok())
-                    .map(|age| age.as_secs() > SINGLE_FLIGHT_STALE_SECS)
-                    .unwrap_or(false);
-                if is_stale {
+                if !crate::build_jobs::is_lock_file_active(lock_path, SINGLE_FLIGHT_STALE_SECS) {
                     let _ = fs::remove_file(lock_path);
-                    match OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(lock_path)
-                    {
+                    match Self::open_exclusive_new(lock_path) {
                         Ok(mut file) => {
                             let _ =
                                 writeln!(file, "pid={}\nts_ms={}", std::process::id(), now_ms());
+                            let _ = file.flush();
                             Ok(Some(Self {
+                                #[cfg(windows)]
+                                _file: Some(file),
                                 path: lock_path.to_path_buf(),
                             }))
                         }
@@ -762,6 +766,10 @@ impl SingleFlightLock {
 
 impl Drop for SingleFlightLock {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            self._file = None;
+        }
         let _ = fs::remove_file(&self.path);
     }
 }

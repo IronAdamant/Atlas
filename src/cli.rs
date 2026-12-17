@@ -655,8 +655,9 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     let res: Result<(), String> = match cmd {
         "version" | "--version" | "-V" => {
-            println!("atlas {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+            reject_unknown_flags("version", rest, &[], &[]).map(|()| {
+                println!("atlas {}", env!("CARGO_PKG_VERSION"));
+            })
         }
         "build" => cmd_build(rest),
         "refresh" => cmd_refresh(rest),
@@ -741,7 +742,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             summary.edge_count,
             summary.community_count,
             summary.god_node_count,
-            summary.out_dir.display(),
+            plain_path_string(&summary.out_dir),
             format_bytes_human(summary.store_bytes)
         );
     }
@@ -802,7 +803,7 @@ fn cmd_refresh(args: &[String]) -> Result<(), String> {
             outcome.duration_ms,
             outcome.node_count,
             outcome.edge_count,
-            out_dir.display()
+            plain_path_string(&out_dir)
         );
     }
     Ok(())
@@ -1259,17 +1260,14 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
     if has_flag(args, "--json") {
         let payload = JsonValue::object(vec![
             ("format", JsonValue::Str(format)),
-            (
-                "out_dir",
-                JsonValue::Str(out_dir.to_string_lossy().into_owned()),
-            ),
+            ("out_dir", JsonValue::Str(plain_path_string(&out_dir))),
             ("file_count", JsonValue::Int(written.len() as i64)),
             (
                 "files",
                 JsonValue::Array(
                     written
                         .into_iter()
-                        .map(|p| JsonValue::Str(p.to_string_lossy().into_owned()))
+                        .map(|p| JsonValue::Str(plain_path_string(&p)))
                         .collect(),
                 ),
             ),
@@ -1279,7 +1277,7 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
         println!(
             "Exported {} file(s) ({format}) into {}",
             written.len(),
-            out_dir.display()
+            plain_path_string(&out_dir)
         );
     }
     Ok(())

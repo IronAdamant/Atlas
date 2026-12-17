@@ -128,7 +128,7 @@ impl QuerySubgraphResult {
                 ),
             ));
         }
-        if !found {
+        if !found && !self.truncated {
             fields.push((
                 "why_empty",
                 JsonValue::Str(format!(
@@ -826,8 +826,14 @@ pub fn query_subgraph(
                     result.seed_ids.retain(|&id| id != removed);
                 }
                 result.truncated = true;
+            } else if !result.seed_ids.is_empty() {
+                result.seed_ids.clear();
+                result.truncated = true;
+            } else if !result.node_ids.is_empty() {
+                // Budget is smaller than even one full node entry: drop it so serialized JSON stays <= max_chars.
+                result.node_ids.clear();
+                result.truncated = true;
             } else {
-                // Keep top single seed protected even if `char_budget` is smaller than one node.
                 result.truncated = true;
                 break;
             }
@@ -1502,10 +1508,25 @@ mod tests {
         assert!(seeds.contains("billing::invoice_ledger"));
         assert!(seeds.iter().any(|s| s.starts_with("auth::")));
 
-        // Tight char budget truncates gracefully while keeping top seed protected.
-        let tight = query_subgraph(&g, "auth invoice", 10, 120, false);
+        // Tight char budget truncates gracefully while keeping top seed protected within budget.
+        let tight = query_subgraph(&g, "auth invoice", 10, 420, false);
         assert!(!tight.node_ids.is_empty());
         assert!(tight.truncated);
+        assert!(
+            tight.to_compact_json_string(&g).len() <= 420,
+            "tight subgraph exceeded 420 chars: {}",
+            tight.to_compact_json_string(&g).len()
+        );
+
+        // Sub-node char budget drops even the last node so compact JSON stays strictly <= max_chars.
+        let sub_node = query_subgraph(&g, "auth invoice", 10, 200, false);
+        assert!(sub_node.truncated);
+        assert!(sub_node.node_ids.is_empty());
+        assert!(
+            sub_node.to_compact_json_string(&g).len() <= 200,
+            "sub-node subgraph exceeded 200 chars: {}",
+            sub_node.to_compact_json_string(&g).len()
+        );
     }
 
     #[test]
@@ -1581,19 +1602,70 @@ mod tests {
             .iter()
             .any(|v| v.as_str() == Some("rust::src/mesh.rs::QuadMesh_subdivide")));
 
-        // 4. Tight `max_chars` (500) trims `expansion_stopped_at_hubs` so output stays <= 500.
-        let mut hub_graph = g.clone();
+        // 4. Tight `max_chars` (500) trims `expansion_stopped_at_hubs` (populated via non-matching god hubs)
+        //    so output stays strictly <= 500, and very tight `max_chars` (300) also stays <= 300.
+        let mut hub_nodes = vec![mk_node(
+            "rust::src/mesh.rs::QuadMesh_subdivide",
+            "QuadMesh_subdivide",
+            "src/mesh.rs",
+        )];
+        let mut hub_edges = Vec::new();
+        for i in 0..10 {
+            let id = format!("rust::src/router.rs::hub_router_dispatch_{i:02}");
+            hub_nodes.push(mk_node(
+                &id,
+                &format!("hub_router_dispatch_{i:02}"),
+                "src/router.rs",
+            ));
+            hub_edges.push(mk_edge(
+                "rust::src/mesh.rs::QuadMesh_subdivide",
+                &id,
+                "calls",
+                Confidence::Extracted,
+                1.0,
+            ));
+        }
+        let mut hub_graph = build_graph(
+            "hub-budget",
+            &[ExtractedUnit {
+                source_file: "src/mesh.rs".to_string(),
+                content_sha256: "hb".to_string(),
+                language: "rust".to_string(),
+                tier: "line_heuristics".to_string(),
+                nodes: hub_nodes,
+                edges: hub_edges,
+                hyperedges: Vec::new(),
+                unresolved_calls: Vec::new(),
+            }],
+        );
         for node in &mut hub_graph.nodes {
-            if node.label.starts_with("subdiv_helper_") {
+            if node.label.starts_with("hub_router_dispatch_") {
                 node.is_god_node = true;
             }
         }
-        let tight = query_subgraph(&hub_graph, "subdivide", 24, 500, true);
+        let untrimmed = query_subgraph(&hub_graph, "subdivide", 24, 12_000, false);
+        assert_eq!(
+            untrimmed.blocked_hubs.len(),
+            10,
+            "non-matching god hubs must populate expansion_stopped_at_hubs"
+        );
+        let tight = query_subgraph(&hub_graph, "subdivide", 24, 500, false);
         let tight_compact = tight.to_compact_json_string(&hub_graph);
         assert!(
             tight_compact.len() <= 500,
             "tight max_chars 500 was exceeded ({} bytes): {tight_compact}",
             tight_compact.len()
+        );
+        assert!(
+            tight.blocked_hubs.len() < untrimmed.blocked_hubs.len(),
+            "tight max_chars must trim expansion_stopped_at_hubs"
+        );
+        let tiny = query_subgraph(&hub_graph, "subdivide", 24, 300, false);
+        let tiny_compact = tiny.to_compact_json_string(&hub_graph);
+        assert!(
+            tiny_compact.len() <= 300,
+            "tiny max_chars 300 was exceeded ({} bytes): {tiny_compact}",
+            tiny_compact.len()
         );
     }
 }

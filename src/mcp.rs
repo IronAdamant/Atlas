@@ -920,7 +920,14 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                     .unwrap_or(true);
                 match self.load_graph_for_tool(&root, name) {
                     Ok((g, behind)) => {
-                        let res = query_subgraph(&g, q, max_nodes, max_chars, fuzzy);
+                        let behind_overhead = behind.as_ref().map_or(0, |info| {
+                            let commits_len =
+                                info.behind_commits.map_or(4, |n| n.to_string().len());
+                            // `,"behind_commits":<n>,"analysed_at":"<ts>","analysed_commit":"<sha>"`
+                            64 + commits_len + info.analysed_at.len() + info.analysed_commit.len()
+                        });
+                        let effective_budget = max_chars.saturating_sub(behind_overhead);
+                        let res = query_subgraph(&g, q, max_nodes, effective_budget, fuzzy);
                         Self::finish_read_json(res.to_json(&g), behind)
                     }
                     Err(res) => res,
