@@ -136,7 +136,44 @@ fn utc_ymdhms_now() -> (i32, u32, u32, u32, u32, u32) {
     (y, m, d, hour, min, sec)
 }
 
-/// Write a dated pre-overwrite backup (`atlas-backup-YYYYMMDD-HHMMSS.json`) into `backup_dir`.
+/// Maximum number of dated backups retained in `backup_dir`.
+pub const MAX_BACKUPS: usize = 2;
+
+/// Prunes dated backup files in `backup_dir`, keeping only the `keep` newest files.
+pub fn prune_backups(backup_dir: &Path, keep: usize) -> usize {
+    let Ok(rd) = fs::read_dir(backup_dir) else {
+        return 0;
+    };
+    let mut entries: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("atlas-backup-")
+                && (name.ends_with(".bin") || name.ends_with(".json"))
+            {
+                Some((name, e.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if entries.len() <= keep {
+        return 0;
+    }
+    // Filenames embed `YYYYMMDD-HHMMSS[-n]`, so lexicographic sort orders oldest -> newest.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let to_remove = entries.len() - keep;
+    let mut removed = 0usize;
+    for (_, path) in entries.into_iter().take(to_remove) {
+        if fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Write a dated pre-overwrite binary backup (`atlas-backup-YYYYMMDD-HHMMSS.bin`) into
+/// `backup_dir` and prune older backups beyond [`MAX_BACKUPS`].
 pub fn create_dated_backup(prev_graph: &AtlasGraph, backup_dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(backup_dir).map_err(|e| {
         format!(
@@ -146,13 +183,14 @@ pub fn create_dated_backup(prev_graph: &AtlasGraph, backup_dir: &Path) -> Result
     })?;
     let (y, m, d, h, min, s) = utc_ymdhms_now();
     let base_name = format!("atlas-backup-{y:04}{m:02}{d:02}-{h:02}{min:02}{s:02}");
-    let mut target = backup_dir.join(format!("{base_name}.json"));
+    let mut target = backup_dir.join(format!("{base_name}.bin"));
     let mut counter = 1u32;
     while target.exists() {
-        target = backup_dir.join(format!("{base_name}-{counter}.json"));
+        target = backup_dir.join(format!("{base_name}-{counter}.bin"));
         counter += 1;
     }
-    save_graph_json(prev_graph, &target)?;
+    save_atlas_bin(prev_graph, &target)?;
+    let _ = prune_backups(backup_dir, MAX_BACKUPS);
     Ok(target)
 }
 
@@ -575,7 +613,19 @@ mod tests {
         .expect("dated backup created");
         let fname = backup.file_name().unwrap().to_string_lossy();
         assert!(fname.starts_with("atlas-backup-"));
-        assert!(fname.ends_with(".json"));
+        assert!(fname.ends_with(".bin"));
+
+        // Creating more backups prunes older copies down to MAX_BACKUPS.
+        for _ in 0..4 {
+            create_dated_backup(&prev, &backup_dir).unwrap();
+        }
+        let remaining: Vec<_> = fs::read_dir(&backup_dir).unwrap().flatten().collect();
+        assert!(
+            remaining.len() <= MAX_BACKUPS,
+            "expected at most {} backups after pruning, found {}",
+            MAX_BACKUPS,
+            remaining.len()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

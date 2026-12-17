@@ -1083,10 +1083,7 @@ where
                 continue;
             }
             for b in (a + 1)..n {
-                if low_entropy[b]
-                    || norm_labels[a] == norm_labels[b]
-                    || uf.find(a) == uf.find(b)
-                {
+                if low_entropy[b] || norm_labels[a] == norm_labels[b] || uf.find(a) == uf.find(b) {
                     continue;
                 }
                 candidate_pairs.push((a as u32, b as u32));

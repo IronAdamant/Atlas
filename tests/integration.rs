@@ -29,8 +29,9 @@ use atlas::graph::{
     build_graph, decode_atlas_bin, encode_atlas_bin, from_canonical_json, to_canonical_json,
 };
 use atlas::hooks::{
-    build_and_save_repo, check_staleness, hooks_status, install_hooks, refresh_if_stale,
-    uninstall_hooks, BuildOptions, RefreshOptions, ATLAS_BIN_NAME, DEFAULT_ATLAS_DIR,
+    build_and_save_repo, check_staleness, hooks_status, install_hooks, project_store_key,
+    refresh_if_stale, uninstall_hooks, BuildOptions, RefreshOptions, ATLAS_BIN_NAME,
+    DEFAULT_ATLAS_DIR,
 };
 use atlas::impact::{cross_impact, diff_impact_for_files};
 use atlas::mcp::{
@@ -1135,12 +1136,21 @@ fn atlas_dir_env_externalizes_build_ready_query_and_mcp_with_zero_repo_pollution
     );
     let build_json =
         JsonValue::parse(&String::from_utf8_lossy(&build_out.stdout)).expect("parse build JSON");
+    let canon_repo = fs::canonicalize(&repo.path).expect("canonicalize repo");
+    let expected_store = ext.path.join(project_store_key(&canon_repo));
     assert_eq!(
         build_json.get("out_dir").and_then(JsonValue::as_str),
-        Some(ext.path.to_string_lossy().as_ref())
+        Some(expected_store.to_string_lossy().as_ref())
     );
-    assert!(ext.path.join(ATLAS_BIN_NAME).exists());
-    assert!(ext.path.join("graph.json").exists());
+    assert!(expected_store.join(ATLAS_BIN_NAME).exists());
+    assert!(
+        !expected_store.join("graph.json").exists(),
+        "graph.json must not be written by default"
+    );
+    assert!(
+        !expected_store.join("cache").exists(),
+        "unused extraction cache/ directory must not be written"
+    );
     assert!(
         !repo.path.join(DEFAULT_ATLAS_DIR).exists(),
         "ATLAS_DIR build must not create .atlas inside repo"
@@ -1176,7 +1186,7 @@ fn atlas_dir_env_externalizes_build_ready_query_and_mcp_with_zero_repo_pollution
     );
     assert_eq!(
         ready_json.get("atlas_dir").and_then(JsonValue::as_str),
-        Some(ext.path.to_string_lossy().as_ref())
+        Some(expected_store.to_string_lossy().as_ref())
     );
     assert!(
         !repo.path.join(DEFAULT_ATLAS_DIR).exists(),
@@ -1266,8 +1276,8 @@ fn atlas_dir_env_externalizes_build_ready_query_and_mcp_with_zero_repo_pollution
     );
     assert!(
         !lines[1].contains("\"isError\":true")
-            && ext.path.join("exports").join("graph.svg").exists(),
-        "default atlas_export must write into ATLAS_DIR/exports: {}",
+            && expected_store.join("exports").join("graph.svg").exists(),
+        "default atlas_export must write into keyed ATLAS_DIR/exports: {}",
         lines[1]
     );
     assert!(

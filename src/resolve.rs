@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use crate::detect::detect_corpus;
+use crate::detect::{detect_corpus_report, DetectionReport};
 use crate::extract_cobol::extract_cobol;
 use crate::extract_code::extract_code_file;
 use crate::extract_code::Extractor;
@@ -1001,7 +1001,18 @@ pub fn extract_repository(
     root: &Path,
     max_files: usize,
 ) -> Result<(Vec<ExtractedUnit>, Vec<ToolLedgerEntry>), String> {
-    let detected = detect_corpus(root, max_files)?;
+    let (units, ledger, _) = extract_repository_with_report(root, max_files)?;
+    Ok((units, ledger))
+}
+
+/// Runs the full repository extraction pipeline and also returns the corpus detection report
+/// (including `skipped_sensitive` and discovered file count).
+pub fn extract_repository_with_report(
+    root: &Path,
+    max_files: usize,
+) -> Result<(Vec<ExtractedUnit>, Vec<ToolLedgerEntry>, DetectionReport), String> {
+    let report = detect_corpus_report(root, max_files)?;
+    let detected = &report.files;
     let (scip_units, _scip_covered) = discover_and_ingest_scip(root)?;
     let (layer0_units, layer0_covered) = ingest_layer0(root)?;
 
@@ -1016,7 +1027,7 @@ pub fn extract_repository(
         scip_files_ingested.insert(name.to_string());
     }
 
-    for file in &detected {
+    for file in detected {
         // Avoid double-parsing files already covered by Layer-0 `stele` / `wikifier`!
         if layer0_covered.contains(&file.rel_path) {
             continue;
@@ -1088,7 +1099,7 @@ pub fn extract_repository(
         });
     }
 
-    Ok((units, tool_ledger))
+    Ok((units, tool_ledger, report))
 }
 
 /// Reads a text source file lossily so real-world Latin-1 / Windows-1252 comments in C/C++/Java/COBOL

@@ -13,18 +13,23 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::analytics::{find_surprising_connections, generate_questions};
+use crate::build_jobs::{
+    estimate_answer, estimate_build, format_duration_human, is_build_lock_active,
+    last_build_duration_ms, read_build_state, BuildCoordinator, StartOutcome,
+    CHEAP_REBUILD_THRESHOLD_MS, DEFAULT_BUILD_WAIT_SECS, MAX_BUILD_WAIT_SECS,
+};
 use crate::cli::run_export_format;
 use crate::detect::resolve_root_repo;
 use crate::export_report::render_graph_report;
 use crate::extract_structured::get_section;
 use crate::global::{default_global_graph_paths, global_query, load_global_graph};
 use crate::hooks::{
-    check_staleness, load_existing_graph, resolve_atlas_dir, ATLAS_BIN_NAME, ATLAS_JSON_NAME,
+    check_behind_head, check_staleness, load_existing_graph, resolve_atlas_dir, BehindHeadInfo,
+    ATLAS_BIN_NAME, ATLAS_JSON_NAME,
 };
 use crate::impact::{
-    cross_impact, diff_impact, diff_impact_between, diff_impact_for_files, resolve_commit_range,
+    diff_impact, diff_impact_between, diff_impact_for_files, resolve_commit_range, try_cross_impact,
 };
-use crate::prs::{analyze_pr_conflicts, analyze_repo_prs, PrFiles};
 use crate::query::{explain_concept, query_subgraph, shortest_path};
 use crate::types::AtlasGraph;
 use crate::velum::fence::fence_stored_data;
@@ -41,6 +46,7 @@ pub const MAX_CACHED_PROJECTS: usize = 8;
 
 /// Exact 15 non-overlapping MCP tools exposed by `atlas-mcp`.
 pub const ATLAS_MCP_TOOL_NAMES: &[&str] = &[
+    "atlas_build",
     "atlas_query_subgraph",
     "atlas_shortest_path",
     "atlas_explain_concept",
@@ -53,7 +59,6 @@ pub const ATLAS_MCP_TOOL_NAMES: &[&str] = &[
     "atlas_cross_impact",
     "atlas_diff_impact",
     "atlas_global_query",
-    "atlas_pr_impact",
     "atlas_export",
     "atlas_graph_stats",
 ];
@@ -210,18 +215,26 @@ impl LruGraphCache {
 pub struct AtlasMcpHandler {
     default_root: PathBuf,
     cache: Mutex<LruGraphCache>,
+    builds: BuildCoordinator,
     mem_harness_mode: bool,
+    read_only: bool,
 }
 
 impl AtlasMcpHandler {
-    /// Creates an [`AtlasMcpHandler`] rooted at `default_root` (automatically resolving
-    /// linked git worktrees to the canonical root repository).
+    /// Creates a read-write [`AtlasMcpHandler`] rooted at `default_root`.
     pub fn new(default_root: PathBuf) -> Self {
+        Self::new_with_access(default_root, Access::ReadWrite)
+    }
+
+    /// Creates an [`AtlasMcpHandler`] rooted at `default_root` with explicit read-only / read-write mode.
+    pub fn new_with_access(default_root: PathBuf, access: Access) -> Self {
         let resolved = resolve_root_repo(&default_root);
         Self {
             default_root: resolved,
             cache: Mutex::new(LruGraphCache::new(MAX_CACHED_PROJECTS)),
+            builds: BuildCoordinator::new(),
             mem_harness_mode: is_mem_harness_mode(),
+            read_only: access == Access::ReadOnly,
         }
     }
 
@@ -247,12 +260,149 @@ impl AtlasMcpHandler {
         }
     }
 
+    fn raw_project_path(&self, args: &JsonValue) -> PathBuf {
+        match args.get("project_dir").and_then(JsonValue::as_str) {
+            Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+            _ => self.default_root.clone(),
+        }
+    }
+
     fn load_graph_for_root(&self, canonical_root: &Path) -> Result<Arc<AtlasGraph>, String> {
         let mut cache = self
             .cache
             .lock()
             .map_err(|_| "internal cache lock poisoned".to_string())?;
         cache.get_or_load(canonical_root)
+    }
+
+    /// Loads the graph for `root`, refreshing inline if behind HEAD and cheap, or starting
+    /// a background build when no graph exists (unless read-only).
+    fn load_graph_for_tool(
+        &self,
+        root: &Path,
+        tool_name: &str,
+    ) -> Result<(Arc<AtlasGraph>, Option<BehindHeadInfo>), ToolResult> {
+        let store = resolve_atlas_dir(root);
+        if let Ok(graph) = self.load_graph_for_root(root) {
+            let behind = check_behind_head(root, &graph);
+            if let Some(info) = behind {
+                let on_disk =
+                    store.join(ATLAS_BIN_NAME).exists() || store.join(ATLAS_JSON_NAME).exists();
+                let cheap = !self.read_only
+                    && on_disk
+                    && last_build_duration_ms(&store)
+                        .map(|ms| ms <= CHEAP_REBUILD_THRESHOLD_MS)
+                        .unwrap_or_else(|| graph.node_count() <= 2_500);
+                if cheap {
+                    if let Ok(Some(_)) = self.builds.try_inline_rebuild(root, &store) {
+                        if let Ok(fresh) = self.load_graph_for_root(root) {
+                            let still_behind = check_behind_head(root, &fresh);
+                            return Ok((fresh, still_behind));
+                        }
+                    }
+                }
+                return Ok((graph, Some(info)));
+            }
+            return Ok((graph, None));
+        }
+
+        // No graph exists yet for this project.
+        if self.read_only {
+            return Err(ToolResult::err(
+                ErrorClass::NotFound,
+                format!(
+                    "no graph for {} (store {}); this server is read-only: run `atlas build {}`",
+                    root.display(),
+                    store.display(),
+                    root.display()
+                ),
+            ));
+        }
+
+        // Check whether a build is already running or the previous build failed.
+        if let Some(st) = read_build_state(&store) {
+            if st.state == "running" {
+                let elapsed = st.elapsed_seconds();
+                let remaining = st.estimate.seconds.saturating_sub(elapsed).max(1);
+                return Err(ToolResult {
+                    text: format!(
+                        "still building: about {} more ({} s so far); ask again with {tool_name}.",
+                        format_duration_human(remaining),
+                        elapsed
+                    ),
+                    is_error: true,
+                    fence_stored_data: false,
+                });
+            }
+            if st.state == "failed" {
+                let err_line = st.error.as_deref().unwrap_or("unknown build error");
+                return Err(ToolResult::err(
+                    ErrorClass::Internal,
+                    format!(
+                        "the last build of {} failed: {err_line}. Call atlas_build to try again.",
+                        root.display()
+                    ),
+                ));
+            }
+        } else if is_build_lock_active(&store) {
+            return Err(ToolResult {
+                text: format!(
+                    "still building: about 10 s more (0 s so far); ask again with {tool_name}."
+                ),
+                is_error: true,
+                fence_stored_data: false,
+            });
+        }
+
+        let est = match estimate_build(root, 10_000) {
+            Ok(e) => e,
+            Err(e) => return Err(ToolResult::err(ErrorClass::InvalidParams, e)),
+        };
+
+        match self.builds.start_background(root, &store, est.clone(), false) {
+            Ok(StartOutcome::Started) => Err(ToolResult {
+                text: format!(
+                    "started: about {}; ask again with {tool_name}. Estimated {} files, ~{} MB memory, ~{} MB disk.",
+                    format_duration_human(est.seconds),
+                    est.files,
+                    est.memory_mb,
+                    est.disk_mb
+                ),
+                is_error: true,
+                fence_stored_data: false,
+            }),
+            Ok(StartOutcome::AlreadyRunning {
+                elapsed_seconds,
+                estimate,
+            }) => {
+                let remaining = estimate.seconds.saturating_sub(elapsed_seconds).max(1);
+                Err(ToolResult {
+                    text: format!(
+                        "still building: about {} more ({} s so far); ask again with {tool_name}.",
+                        format_duration_human(remaining),
+                        elapsed_seconds
+                    ),
+                    is_error: true,
+                    fence_stored_data: false,
+                })
+            }
+            Err(e) => Err(ToolResult::err(ErrorClass::Internal, e)),
+        }
+    }
+
+    fn finish_read_json(mut val: JsonValue, behind: Option<BehindHeadInfo>) -> ToolResult {
+        if let Some(info) = behind {
+            val.set_key(
+                "behind_commits",
+                match info.behind_commits {
+                    Some(n) => JsonValue::Int(n),
+                    None => JsonValue::Null,
+                },
+            );
+            val.set_key("analysed_at", JsonValue::Str(info.analysed_at));
+            val.set_key("analysed_commit", JsonValue::Str(info.analysed_commit));
+        }
+        ToolResult::ok_fenced(val.to_json_string())
     }
 
     fn stats_json(&self, root: &Path, graph: &AtlasGraph) -> JsonValue {
@@ -468,6 +618,26 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
     fn tools(&self) -> Vec<ToolSpec> {
         let specs = vec![
             ToolSpec {
+                name: "atlas_build".to_string(),
+                description: "Build or refresh the Atlas knowledge graph for a repository or worktree. Reports file count, time, memory, and disk estimates; waits up to wait_seconds and joins any already-running build for the same project.".to_string(),
+                input_schema: schema_obj(
+                    vec![
+                        ("project_dir", prop("string", "Optional checkout or worktree directory (default: server's project).")),
+                        ("wait_seconds", prop("integer", "Seconds to wait for the build to finish before returning running status (default 20, max 600).")),
+                        ("estimate_only", prop("boolean", "If true, return cost estimate without starting a build.")),
+                        ("force", prop("boolean", "If true, save even when the new graph is much smaller than the previous one.")),
+                    ],
+                    &[],
+                ),
+                annotations: ToolAnnotations {
+                    title: "Build Atlas Knowledge Graph".to_string(),
+                    read_only_hint: false,
+                    destructive_hint: false,
+                    idempotent_hint: true,
+                    open_world_hint: false,
+                },
+            },
+            ToolSpec {
                 name: "atlas_query_subgraph".to_string(),
                 description: "Token-budgeted architectural subgraph query with trigram/IDF scoring, fuzzy fallback, and hub-transit blocking.".to_string(),
                 input_schema: schema_obj(
@@ -626,25 +796,6 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 annotations: read_only_ann("Cross-Repo Global Graph Query"),
             },
             ToolSpec {
-                name: "atlas_pr_impact".to_string(),
-                description: "Computes per-PR affected Leiden communities and cross-PR subsystem conflict matrix (via gh or explicit PR file sets).".to_string(),
-                input_schema: schema_obj(
-                    vec![
-                        ("project_dir", prop("string", "Optional repository path.")),
-                        ("limit", prop("integer", "Maximum open PRs to fetch (default 20).")),
-                        ("prs", prop("array", "Optional explicit PR file sets for offline analysis.")),
-                    ],
-                    &[],
-                ),
-                annotations: ToolAnnotations {
-                    title: "PR Subsystem Impact & Conflict Triage".to_string(),
-                    read_only_hint: true,
-                    destructive_hint: false,
-                    idempotent_hint: true,
-                    open_world_hint: true,
-                },
-            },
-            ToolSpec {
                 name: "atlas_export".to_string(),
                 description: "Exports graph artifacts (report, html, gfy1, callflow, tree, wiki, obsidian, canvas, graphml, svg, cypher, or all).".to_string(),
                 input_schema: schema_obj(
@@ -693,6 +844,55 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
         let root = self.resolve_project(args);
 
         match name {
+            "atlas_build" => {
+                if self.read_only {
+                    return ToolResult::err(
+                        ErrorClass::PolicyDenied,
+                        "atlas_build is not permitted in read-only mode",
+                    );
+                }
+                let raw_path = self.raw_project_path(args);
+                if raw_path.is_file() {
+                    return ToolResult::err(
+                        ErrorClass::InvalidParams,
+                        format!(
+                            "'{}' is a file, not a directory: pass a repository or folder path",
+                            raw_path.display()
+                        ),
+                    );
+                }
+                let wait_seconds = args
+                    .get("wait_seconds")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(DEFAULT_BUILD_WAIT_SECS)
+                    .min(MAX_BUILD_WAIT_SECS);
+                let estimate_only = args
+                    .get("estimate_only")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let force = args
+                    .get("force")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let est = match estimate_build(&root, 10_000) {
+                    Ok(e) => e,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
+                let store = resolve_atlas_dir(&root);
+                if estimate_only {
+                    let ans =
+                        estimate_answer(&root.to_string_lossy(), &store.to_string_lossy(), &est);
+                    return ToolResult::ok(ans.to_json_string());
+                }
+                let (ans, is_err) =
+                    self.builds
+                        .build_and_wait(&root, &store, est, wait_seconds, force);
+                ToolResult {
+                    text: ans.to_json_string(),
+                    is_error: is_err,
+                    fence_stored_data: false,
+                }
+            }
             "atlas_query_subgraph" => {
                 let Some(q) = args.get("query").and_then(JsonValue::as_str) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'query'");
@@ -709,12 +909,12 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                     .get("fuzzy")
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(true);
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => {
+                match self.load_graph_for_tool(&root, name) {
+                    Ok((g, behind)) => {
                         let res = query_subgraph(&g, q, max_nodes, max_chars, fuzzy);
-                        ToolResult::ok_fenced(res.to_json(&g).to_json_pretty())
+                        Self::finish_read_json(res.to_json(&g), behind)
                     }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                    Err(res) => res,
                 }
             }
             "atlas_shortest_path" => {
@@ -728,19 +928,19 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                     .get("max_depth")
                     .and_then(JsonValue::as_u64)
                     .unwrap_or(6) as usize;
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => match shortest_path(&g, src, tgt, max_depth) {
-                        Some(p) => ToolResult::ok_fenced(p.to_json(&g).to_json_pretty()),
-                        None => ToolResult::ok_fenced(
+                match self.load_graph_for_tool(&root, name) {
+                    Ok((g, behind)) => match shortest_path(&g, src, tgt, max_depth) {
+                        Some(p) => Self::finish_read_json(p.to_json(&g), behind),
+                        None => Self::finish_read_json(
                             JsonValue::object(vec![
                                 ("found", JsonValue::Bool(false)),
                                 ("source", JsonValue::Str(src.to_string())),
                                 ("target", JsonValue::Str(tgt.to_string())),
-                            ])
-                            .to_json_pretty(),
+                            ]),
+                            behind,
                         ),
                     },
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                    Err(res) => res,
                 }
             }
             "atlas_explain_concept" => {
@@ -757,19 +957,19 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                             .collect()
                     })
                     .unwrap_or_default();
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => {
+                match self.load_graph_for_tool(&root, name) {
+                    Ok((g, behind)) => {
                         let out = explain_concept(&g, q, &memories);
-                        ToolResult::ok_fenced(out.to_json_pretty())
+                        Self::finish_read_json(out, behind)
                     }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                    Err(res) => res,
                 }
             }
             "atlas_communities" => {
                 let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(50) as usize;
                 let filter_id = args.get("community_id").and_then(JsonValue::as_u64);
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => {
+                match self.load_graph_for_tool(&root, name) {
+                    Ok((g, behind)) => {
                         let items: Vec<JsonValue> = g
                             .communities
                             .iter()
@@ -804,42 +1004,42 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                             ("count", JsonValue::Int(items.len() as i64)),
                             ("communities", JsonValue::Array(items)),
                         ]);
-                        ToolResult::ok_fenced(val.to_json_pretty())
+                        Self::finish_read_json(val, behind)
                     }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                    Err(res) => res,
                 }
             }
             "atlas_god_nodes" => {
                 let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20) as usize;
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => {
-                        ToolResult::ok_fenced(Self::god_nodes_json(&g, limit).to_json_pretty())
+                match self.load_graph_for_tool(&root, name) {
+                    Ok((g, behind)) => {
+                        Self::finish_read_json(Self::god_nodes_json(&g, limit), behind)
                     }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                    Err(res) => res,
                 }
             }
             "atlas_surprises" => {
                 let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20) as usize;
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => {
-                        ToolResult::ok_fenced(Self::surprises_json(&g, limit).to_json_pretty())
+                match self.load_graph_for_tool(&root, name) {
+                    Ok((g, behind)) => {
+                        Self::finish_read_json(Self::surprises_json(&g, limit), behind)
                     }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                    Err(res) => res,
                 }
             }
             "atlas_questions" => {
                 let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(15) as usize;
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => {
-                        ToolResult::ok_fenced(Self::questions_json(&g, limit).to_json_pretty())
+                match self.load_graph_for_tool(&root, name) {
+                    Ok((g, behind)) => {
+                        Self::finish_read_json(Self::questions_json(&g, limit), behind)
                     }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                    Err(res) => res,
                 }
             }
             "atlas_hyperedges" => {
                 let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(50) as usize;
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => {
+                match self.load_graph_for_tool(&root, name) {
+                    Ok((g, behind)) => {
                         let items: Vec<JsonValue> = g
                             .hyperedges
                             .iter()
@@ -867,9 +1067,9 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                             ("count", JsonValue::Int(items.len() as i64)),
                             ("hyperedges", JsonValue::Array(items)),
                         ]);
-                        ToolResult::ok_fenced(val.to_json_pretty())
+                        Self::finish_read_json(val, behind)
                     }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                    Err(res) => res,
                 }
             }
             "atlas_get_section" => {
@@ -926,11 +1126,12 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                     .get("max_hops")
                     .and_then(JsonValue::as_u64)
                     .unwrap_or(3) as usize;
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => {
-                        ToolResult::ok_fenced(cross_impact(&g, &targets, max_hops).to_json_pretty())
-                    }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                match self.load_graph_for_tool(&root, name) {
+                    Ok((g, behind)) => match try_cross_impact(&g, &targets, max_hops) {
+                        Ok(val) => Self::finish_read_json(val, behind),
+                        Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                    },
+                    Err(res) => res,
                 }
             }
             "atlas_diff_impact" => {
@@ -950,26 +1151,31 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                             .collect()
                     });
 
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => {
+                if explicit_files.is_none() {
+                    // Check revisions BEFORE touching or building the graph so an injected git
+                    // option is always refused immediately with InvalidParams.
+                    if let Err(e) = resolve_commit_range(&root, base_ref, head_ref) {
+                        return ToolResult::err(ErrorClass::InvalidParams, e);
+                    }
+                }
+
+                match self.load_graph_for_tool(&root, name) {
+                    Ok((g, behind)) => {
                         if let Some(files) = explicit_files {
                             let rep = diff_impact_for_files(&g, base_ref, head_ref, &files, None);
-                            ToolResult::ok_fenced(rep.to_json().to_json_pretty())
+                            Self::finish_read_json(rep.to_json(), behind)
                         } else {
-                            // Both names are checked and turned into commit ids before any
-                            // of them is handed to `git diff`: a bad one is the caller's
-                            // mistake and is answered as such.
                             let range = match resolve_commit_range(&root, base_ref, head_ref) {
                                 Ok(range) => range,
                                 Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
                             };
                             match diff_impact_between(&g, &root, &range, None) {
-                                Ok(rep) => ToolResult::ok_fenced(rep.to_json().to_json_pretty()),
+                                Ok(rep) => Self::finish_read_json(rep.to_json(), behind),
                                 Err(e) => ToolResult::err(ErrorClass::Internal, e),
                             }
                         }
                     }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                    Err(res) => res,
                 }
             }
             "atlas_global_query" => {
@@ -985,61 +1191,7 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 match load_global_graph(&global_path) {
                     Ok(gg) => {
                         let out = global_query(&gg, q, repo_filter, limit);
-                        ToolResult::ok_fenced(out.to_json_pretty())
-                    }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
-                }
-            }
-            "atlas_pr_impact" => {
-                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20) as usize;
-                match self.load_graph_for_root(&root) {
-                    Ok(g) => {
-                        if let Some(prs_arr) = args.get("prs").and_then(JsonValue::as_array) {
-                            let parsed_prs: Vec<PrFiles> = prs_arr
-                                .iter()
-                                .map(|item| PrFiles {
-                                    number: item
-                                        .get("number")
-                                        .and_then(JsonValue::as_u64)
-                                        .unwrap_or(0),
-                                    title: item
-                                        .get("title")
-                                        .and_then(JsonValue::as_str)
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    author: item
-                                        .get("author")
-                                        .and_then(JsonValue::as_str)
-                                        .unwrap_or("unknown")
-                                        .to_string(),
-                                    head_ref: item
-                                        .get("head_ref")
-                                        .and_then(JsonValue::as_str)
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    base_ref: item
-                                        .get("base_ref")
-                                        .and_then(JsonValue::as_str)
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    files: item
-                                        .get("files")
-                                        .and_then(JsonValue::as_array)
-                                        .map(|fs| {
-                                            fs.iter()
-                                                .filter_map(JsonValue::as_str)
-                                                .map(String::from)
-                                                .collect()
-                                        })
-                                        .unwrap_or_default(),
-                                })
-                                .collect();
-                            let out = analyze_pr_conflicts(&g, &parsed_prs);
-                            ToolResult::ok_fenced(out.to_json_pretty())
-                        } else {
-                            let out = analyze_repo_prs(&g, &root, limit);
-                            ToolResult::ok_fenced(out.to_json_pretty())
-                        }
+                        ToolResult::ok_fenced(out.to_json_string())
                     }
                     Err(e) => ToolResult::err(ErrorClass::NotFound, e),
                 }
@@ -1132,9 +1284,9 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                     Err(e) => ToolResult::err(ErrorClass::NotFound, e),
                 }
             }
-            "atlas_graph_stats" => match self.load_graph_for_root(&root) {
-                Ok(g) => ToolResult::ok_fenced(self.stats_json(&root, &g).to_json_pretty()),
-                Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+            "atlas_graph_stats" => match self.load_graph_for_tool(&root, name) {
+                Ok((g, behind)) => Self::finish_read_json(self.stats_json(&root, &g), behind),
+                Err(res) => res,
             },
             _ => ToolResult::err(ErrorClass::NotFound, format!("unknown tool: {name}")),
         }
@@ -1231,7 +1383,7 @@ pub fn run_mcp_server(
     access: Access,
     http_addr: Option<String>,
 ) -> Result<(), String> {
-    let handler = Arc::new(AtlasMcpHandler::new(repo_root));
+    let handler = Arc::new(AtlasMcpHandler::new_with_access(repo_root, access));
     validate_zero_overlap(&handler.tools())?;
 
     if let Some(addr) = http_addr {

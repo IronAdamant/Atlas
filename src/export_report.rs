@@ -389,7 +389,7 @@ pub fn render_graph_report(
     // Section 13: Freshness & Git Provenance
     md.push_str("## 13. Freshness & Git Provenance\n\n");
     md.push_str(&format!(
-        "- **HEAD SHA**: `{}`\n- **Built At (epoch ms)**: `{}`\n- **Refresh Strategy**: HEAD-move low-priority incremental refresh (`atlas refresh --if-stale --low-priority`)\n",
+        "- **HEAD SHA**: `{}`\n- **Built At (epoch ms)**: `{}`\n- **Refresh Strategy**: HEAD-move refresh (`atlas refresh --if-stale`)\n",
         graph.head_sha.as_deref().unwrap_or("untracked"),
         graph.built_at_ms
     ));

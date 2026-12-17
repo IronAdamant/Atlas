@@ -1,7 +1,7 @@
 //! Corpus detection, `.gitignore`/`.atlasignore`/`.atlasrc` matching, 3-stage sensitive
 //! file filtering, symlink escape protection, and linked git worktree exclusion.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
@@ -27,15 +27,56 @@ pub struct DetectedFile {
     pub mtime_ns: u64,
 }
 
-/// Stage-1 blocked directory names (matched per relative path segment, case-insensitive).
-const BLOCKED_DIRS: &[&str] = &[
+/// Detailed result of corpus detection including how many files were excluded by
+/// sensitive-path/content rules and whether git was asked for the file list.
+#[derive(Debug, Clone, Default)]
+pub struct DetectionReport {
+    pub files: Vec<DetectedFile>,
+    pub skipped_sensitive: usize,
+    pub used_git: bool,
+}
+
+/// Strips Windows `\\?\` verbatim prefixes before passing paths to external tools like `git`.
+pub(crate) fn plain_path_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    raw.into_owned()
+}
+
+/// Minimal git environment variables forwarded to `run_with_deadline` so git honors
+/// user global excludes (`core.excludesFile`), `GIT_CONFIG_GLOBAL`, and explicit git overrides.
+pub(crate) fn git_env_vars() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "XDG_CONFIG_HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            out.push((key.to_string(), val));
+        }
+    }
+    out
+}
+
+/// Stage-1 blocked directory names (non-sensitive VCS/build/tool caches, lowercase).
+const BLOCKED_NON_SENSITIVE_DIRS: &[&str] = &[
     ".git",
     ".hg",
     ".svn",
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".kube",
     "node_modules",
     "target",
     ".venv",
@@ -55,6 +96,9 @@ const BLOCKED_DIRS: &[&str] = &[
     ".libellus",
     ".mnema",
 ];
+
+/// Stage-1 blocked sensitive directory names (lowercase).
+const BLOCKED_SENSITIVE_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube"];
 
 /// Stage-2 blocked sensitive extensions (lowercase, without leading dot).
 const BLOCKED_SECRET_EXTS: &[&str] = &[
@@ -93,13 +137,12 @@ pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-/// Resolves the canonical root repository directory for `path`.
+/// Resolves the canonical repository or linked-worktree root directory for `path`.
 ///
-/// When `path` is inside a linked git worktree (`git worktree add`), resolves
-/// the root repository so worktrees always query the root repository's canonical graph.
-/// Uses the zero-subprocess `.git` walk first (critical on Windows where spawning
-/// `git.exe` costs >50ms), falling back to `git rev-parse --git-common-dir` when
-/// `GIT_DIR`/`GIT_COMMON_DIR` are set or no `.git` entry was found.
+/// Each linked git worktree is treated as its own checkout (own files, own HEAD, own graph):
+/// walking upward stops at the first directory containing `.git` (whether a directory or a
+/// worktree `.git` pointer file). Falls back to `git rev-parse --show-toplevel` when
+/// `GIT_DIR`/`GIT_WORK_TREE` are set or no `.git` entry was found.
 pub fn resolve_root_repo(path: &Path) -> PathBuf {
     let probe_dir = if path.is_file() {
         path.parent().unwrap_or(path)
@@ -108,7 +151,7 @@ pub fn resolve_root_repo(path: &Path) -> PathBuf {
     };
 
     let has_git_env_override =
-        std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_COMMON_DIR").is_some();
+        std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some();
 
     if !has_git_env_override {
         if let Some(root) = resolve_via_dot_git_walk(probe_dir) {
@@ -116,7 +159,7 @@ pub fn resolve_root_repo(path: &Path) -> PathBuf {
         }
     }
 
-    if let Some(root) = resolve_via_git_common_dir(probe_dir) {
+    if let Some(root) = resolve_via_git_toplevel(probe_dir) {
         return root;
     }
 
@@ -129,15 +172,20 @@ pub fn resolve_root_repo(path: &Path) -> PathBuf {
     fs::canonicalize(probe_dir).unwrap_or_else(|_| probe_dir.to_path_buf())
 }
 
-fn resolve_via_git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let dir_str = dir.to_str()?;
+fn resolve_via_git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let dir_str = plain_path_string(dir);
+    let env_owned = git_env_vars();
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let output = run_with_deadline(
         "git",
-        &["-C", dir_str, "rev-parse", "--git-common-dir"],
+        &["-C", &dir_str, "rev-parse", "--show-toplevel"],
         None,
         Duration::from_secs(3),
         16 * 1024,
-        &[],
+        &env_refs,
     )
     .ok()?;
     if output.exit_code != 0 || output.timed_out {
@@ -148,23 +196,8 @@ fn resolve_via_git_common_dir(dir: &Path) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let common_path = {
-        let p = Path::new(trimmed);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            dir.join(p)
-        }
-    };
-    let canon_common = fs::canonicalize(&common_path).unwrap_or(common_path);
-    if canon_common.file_name() == Some(OsStr::new(".git")) {
-        canon_common
-            .parent()
-            .map(Path::to_path_buf)
-            .or(Some(canon_common))
-    } else {
-        Some(canon_common)
-    }
+    let top_path = PathBuf::from(trimmed);
+    Some(fs::canonicalize(&top_path).unwrap_or(top_path))
 }
 
 fn resolve_via_dot_git_walk(start: &Path) -> Option<PathBuf> {
@@ -172,15 +205,7 @@ fn resolve_via_dot_git_walk(start: &Path) -> Option<PathBuf> {
     loop {
         let dot_git = cur.join(".git");
         if let Ok(meta) = fs::symlink_metadata(&dot_git) {
-            if meta.is_dir() {
-                return Some(cur);
-            }
-            if meta.is_file() {
-                if let Ok(content) = fs::read_to_string(&dot_git) {
-                    if let Some(root) = parse_gitdir_pointer(&cur, &content) {
-                        return Some(root);
-                    }
-                }
+            if meta.is_dir() || meta.is_file() {
                 return Some(cur);
             }
         }
@@ -188,61 +213,6 @@ fn resolve_via_dot_git_walk(start: &Path) -> Option<PathBuf> {
             return None;
         }
     }
-}
-
-fn parse_gitdir_pointer(worktree_dir: &Path, content: &str) -> Option<PathBuf> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("gitdir:") {
-            let target = rest.trim();
-            if target.is_empty() {
-                continue;
-            }
-            let gitdir = {
-                let p = Path::new(target);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    worktree_dir.join(p)
-                }
-            };
-            let canon = fs::canonicalize(&gitdir).unwrap_or(gitdir);
-            // Linked worktrees point to `<root>/.git/worktrees/<name>` (and may have a `commondir` file).
-            let commondir_file = canon.join("commondir");
-            if let Ok(cd_raw) = fs::read_to_string(&commondir_file) {
-                let cd_trim = cd_raw.trim();
-                if !cd_trim.is_empty() {
-                    let cd_path = {
-                        let p = Path::new(cd_trim);
-                        if p.is_absolute() {
-                            p.to_path_buf()
-                        } else {
-                            canon.join(p)
-                        }
-                    };
-                    let canon_cd = fs::canonicalize(&cd_path).unwrap_or(cd_path);
-                    if canon_cd.file_name() == Some(OsStr::new(".git")) {
-                        if let Some(parent) = canon_cd.parent() {
-                            return Some(parent.to_path_buf());
-                        }
-                    }
-                }
-            }
-            // Fallback structural check: `<root>/.git/worktrees/<name>`
-            if let Some(parent1) = canon.parent() {
-                if parent1.file_name() == Some(OsStr::new("worktrees")) {
-                    if let Some(parent2) = parent1.parent() {
-                        if parent2.file_name() == Some(OsStr::new(".git")) {
-                            if let Some(root) = parent2.parent() {
-                                return Some(root.to_path_buf());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Checks Stage-1 (directory) and Stage-2 (filename/extension) sensitive path rules.
@@ -255,7 +225,7 @@ pub fn is_sensitive_path(rel_path: &str) -> bool {
 
     // Stage 1: blocked directory segments
     for seg in &parts[..parts.len().saturating_sub(1)] {
-        if is_sensitive_dir_name(seg) {
+        if is_blocked_dir_name(seg) {
             return true;
         }
     }
@@ -265,12 +235,32 @@ pub fn is_sensitive_path(rel_path: &str) -> bool {
     is_sensitive_filename(filename)
 }
 
-fn is_sensitive_dir_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if BLOCKED_DIRS.contains(&lower.as_str()) {
-        return true;
+/// Returns `true` if `rel_path` matches a secret/credential rule (as opposed to a normal
+/// build/VCS/tool directory like `target` or `node_modules`).
+fn is_secret_path(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
     }
-    lower.contains("secret") || lower.contains("credential")
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        if is_secret_dir_name(seg) {
+            return true;
+        }
+    }
+    is_sensitive_filename(parts[parts.len() - 1])
+}
+
+fn is_secret_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    BLOCKED_SENSITIVE_DIRS.contains(&lower.as_str())
+        || lower.contains("secret")
+        || lower.contains("credential")
+}
+
+fn is_blocked_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    BLOCKED_NON_SENSITIVE_DIRS.contains(&lower.as_str()) || is_secret_dir_name(&lower)
 }
 
 fn is_sensitive_filename(filename: &str) -> bool {
@@ -609,24 +599,31 @@ fn is_ignored(rules: &[IgnoreRule], rel_path: &str, is_dir: bool) -> bool {
     ignored
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage3Outcome {
+    Ok,
+    Binary,
+    SensitiveKey,
+}
+
 /// Stage-3 content check: rejects binary text files (NUL bytes / high control ratio)
 /// and files containing embedded PEM private key blocks.
-fn stage3_blocks_text_content(path: &Path) -> bool {
+fn stage3_check_text_content(path: &Path) -> Stage3Outcome {
     let Ok(mut f) = fs::File::open(path) else {
-        return true;
+        return Stage3Outcome::Binary;
     };
     let mut buf = [0u8; 8192];
     let n = match f.read(&mut buf) {
         Ok(n) => n,
-        Err(_) => return true,
+        Err(_) => return Stage3Outcome::Binary,
     };
     let sample = &buf[..n];
     if sample.is_empty() {
-        return false;
+        return Stage3Outcome::Ok;
     }
     // Binary check: NUL byte anywhere in first 8 KiB
     if sample.contains(&0) {
-        return true;
+        return Stage3Outcome::Binary;
     }
     let mut ctrl_count = 0usize;
     for &b in sample {
@@ -635,13 +632,13 @@ fn stage3_blocks_text_content(path: &Path) -> bool {
         }
     }
     if ctrl_count * 10 > sample.len() * 3 {
-        return true;
+        return Stage3Outcome::Binary;
     }
     // Stage-3 sensitive content check: PEM private key block
     if contains_bytes(sample, b"-----BEGIN ") && contains_bytes(sample, b"PRIVATE KEY-----") {
-        return true;
+        return Stage3Outcome::SensitiveKey;
     }
-    false
+    Stage3Outcome::Ok
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -670,6 +667,124 @@ fn mtime_ns_from_meta(meta: &fs::Metadata) -> u64 {
 /// Walks `root` deterministically and returns all supported, non-ignored, non-sensitive
 /// corpus files up to `max_files` (if `max_files > 0`).
 pub fn detect_corpus(root: &Path, max_files: usize) -> Result<Vec<DetectedFile>, String> {
+    detect_corpus_report(root, max_files).map(|r| r.files)
+}
+
+/// Fast file count estimate for `atlas_build` cost reporting (skips Stage-3 content reads).
+pub fn estimate_corpus_files(root: &Path, max_files: usize) -> Result<usize, String> {
+    detect_corpus_inner(root, max_files, false).map(|r| r.files.len())
+}
+
+/// Walks `root` deterministically, honoring git ignore rules via `git ls-files` inside a git
+/// repository, and returns both discovered files and the count of sensitive paths skipped.
+pub fn detect_corpus_report(root: &Path, max_files: usize) -> Result<DetectionReport, String> {
+    detect_corpus_inner(root, max_files, true)
+}
+
+fn git_list_corpus_paths(canon_root: &Path) -> Option<Vec<String>> {
+    // Only spawn git if `canon_root` is inside a git checkout/worktree or GIT_DIR is set.
+    if std::env::var_os("GIT_DIR").is_none() && resolve_via_dot_git_walk(canon_root).is_none() {
+        return None;
+    }
+    let root_str = plain_path_string(canon_root);
+    let env_owned = git_env_vars();
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let out = run_with_deadline(
+        "git",
+        &[
+            "-C",
+            &root_str,
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+        None,
+        Duration::from_secs(30),
+        32 * 1024 * 1024,
+        &env_refs,
+    )
+    .ok()?;
+    if out.exit_code != 0 || out.timed_out {
+        return None;
+    }
+    let mut paths: Vec<String> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            String::from_utf8_lossy(raw)
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Some(paths)
+}
+
+fn load_atlasignore_chain(
+    canon_root: &Path,
+    rel_dir: &str,
+    cache: &mut HashMap<String, Vec<IgnoreRule>>,
+) -> Vec<IgnoreRule> {
+    let mut rules = Vec::new();
+    let mut cur = String::new();
+    let segments: Vec<&str> = if rel_dir.is_empty() {
+        Vec::new()
+    } else {
+        rel_dir.split('/').collect()
+    };
+    for seg in segments {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        let dir_rules = cache.entry(cur.clone()).or_insert_with(|| {
+            let mut v = Vec::new();
+            load_ignore_file(&canon_root.join(&cur).join(".atlasignore"), &cur, &mut v);
+            v
+        });
+        rules.extend(dir_rules.iter().cloned());
+    }
+    rules
+}
+
+fn has_nested_worktree_ancestor(
+    canon_root: &Path,
+    rel_dir: &str,
+    cache: &mut HashMap<String, bool>,
+) -> bool {
+    if rel_dir.is_empty() {
+        return false;
+    }
+    let mut cur = String::new();
+    for seg in rel_dir.split('/') {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(seg);
+        let is_wt = *cache
+            .entry(cur.clone())
+            .or_insert_with(|| is_linked_worktree_dir(&canon_root.join(&cur)));
+        if is_wt {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_corpus_inner(
+    root: &Path,
+    max_files: usize,
+    check_stage3: bool,
+) -> Result<DetectionReport, String> {
     if !root.exists() {
         return Err(format!("corpus root does not exist: {}", root.display()));
     }
@@ -689,19 +804,174 @@ pub fn detect_corpus(root: &Path, max_files: usize) -> Result<Vec<DetectedFile>,
         (m, None) => m,
     };
 
+    let canon_atlas = fs::canonicalize(crate::hooks::resolve_atlas_dir(&canon_root))
+        .ok()
+        .filter(|p| p != &canon_root && p.starts_with(&canon_root));
+
+    // Inside a git repository, ask git which files are tracked or non-ignored so `.gitignore`,
+    // `.git/info/exclude`, and global `core.excludesFile` are all honored automatically.
+    if let Some(git_paths) = git_list_corpus_paths(&canon_root) {
+        let mut base_rules = rc.ignore_rules;
+        load_ignore_file(&canon_root.join(".atlasignore"), "", &mut base_rules);
+        let mut sub_ignore_cache: HashMap<String, Vec<IgnoreRule>> = HashMap::new();
+        let mut wt_cache: HashMap<String, bool> = HashMap::new();
+
+        let mut files: Vec<DetectedFile> = Vec::new();
+        let mut skipped_sensitive = 0usize;
+
+        for rel_path in git_paths {
+            if effective_max_files > 0 && files.len() >= effective_max_files {
+                break;
+            }
+
+            // Stage-1 & Stage-2 sensitive path check (distinguish secrets from normal build dirs).
+            if is_secret_path(&rel_path) {
+                skipped_sensitive += 1;
+                continue;
+            }
+            if is_sensitive_path(&rel_path) {
+                continue;
+            }
+
+            let rel_dir = rel_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            if has_nested_worktree_ancestor(&canon_root, rel_dir, &mut wt_cache) {
+                continue;
+            }
+
+            // Apply `.atlasrc` and `.atlasignore` rules.
+            let mut active_rules = base_rules.clone();
+            if !rel_dir.is_empty() {
+                active_rules.extend(load_atlasignore_chain(
+                    &canon_root,
+                    rel_dir,
+                    &mut sub_ignore_cache,
+                ));
+            }
+            if !active_rules.is_empty() {
+                // Also check ancestor directory ignore rules.
+                let mut dir_ignored = false;
+                if !rel_dir.is_empty() {
+                    let mut cur = String::new();
+                    for seg in rel_dir.split('/') {
+                        if !cur.is_empty() {
+                            cur.push('/');
+                        }
+                        cur.push_str(seg);
+                        if is_ignored(&active_rules, &cur, true) {
+                            dir_ignored = true;
+                            break;
+                        }
+                    }
+                }
+                if dir_ignored || is_ignored(&active_rules, &rel_path, false) {
+                    continue;
+                }
+            }
+
+            let abs = canon_root.join(&rel_path);
+            let Ok(sym_meta) = fs::symlink_metadata(&abs) else {
+                continue;
+            };
+            let is_symlink = is_symlink_or_reparse(&sym_meta);
+            let (target_path, target_meta) = if is_symlink {
+                let Ok(canon_target) = fs::canonicalize(&abs) else {
+                    continue;
+                };
+                if !canon_target.starts_with(&canon_root) {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&canon_target) else {
+                    continue;
+                };
+                if let Ok(target_rel) = canon_target.strip_prefix(&canon_root) {
+                    let target_rel_str = target_rel.to_string_lossy().replace('\\', "/");
+                    if is_secret_path(&target_rel_str) {
+                        skipped_sensitive += 1;
+                        continue;
+                    }
+                    if is_sensitive_path(&target_rel_str) {
+                        continue;
+                    }
+                }
+                (canon_target, meta)
+            } else {
+                // Ensure no parent directory symlink escapes canon_root.
+                let Ok(canon_file) = fs::canonicalize(&abs) else {
+                    continue;
+                };
+                if !canon_file.starts_with(&canon_root) {
+                    continue;
+                }
+                (canon_file, sym_meta)
+            };
+
+            if !target_meta.is_file() {
+                continue;
+            }
+            if let Some(ref ca) = canon_atlas {
+                if target_path.starts_with(ca) {
+                    continue;
+                }
+            }
+
+            let Some((language, modality)) = detect_language_and_modality(&rel_path) else {
+                continue;
+            };
+
+            let size = target_meta.len();
+            let is_binary_modality = modality == "multimodal" || modality == "scip";
+            let size_limit = if is_binary_modality {
+                MAX_MULTIMODAL_BYTES
+            } else {
+                rc.max_text_bytes
+            };
+            if size > size_limit {
+                continue;
+            }
+
+            if check_stage3 && !is_binary_modality {
+                match stage3_check_text_content(&target_path) {
+                    Stage3Outcome::Ok => {}
+                    Stage3Outcome::Binary => continue,
+                    Stage3Outcome::SensitiveKey => {
+                        skipped_sensitive += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let mtime_ns = mtime_ns_from_meta(&target_meta);
+            files.push(DetectedFile {
+                rel_path,
+                abs_path: target_path,
+                language: language.to_string(),
+                modality: modality.to_string(),
+                size,
+                mtime_ns,
+            });
+        }
+
+        return Ok(DetectionReport {
+            files,
+            skipped_sensitive,
+            used_git: true,
+        });
+    }
+
+    // Fallback filesystem walk when not inside a git repository (or git is unavailable).
     let mut rules = rc.ignore_rules;
+    load_ignore_file(&canon_root.join(".git/info/exclude"), "", &mut rules);
     load_ignore_file(&canon_root.join(".gitignore"), "", &mut rules);
     load_ignore_file(&canon_root.join(".atlasignore"), "", &mut rules);
 
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     visited_dirs.insert(canon_root.clone());
-    if let Ok(canon_atlas) = fs::canonicalize(crate::hooks::resolve_atlas_dir(&canon_root)) {
-        if canon_atlas != canon_root && canon_atlas.starts_with(&canon_root) {
-            visited_dirs.insert(canon_atlas);
-        }
+    if let Some(ca) = canon_atlas {
+        visited_dirs.insert(ca);
     }
 
     let mut files: Vec<DetectedFile> = Vec::new();
+    let mut skipped_sensitive = 0usize;
     walk_dir(
         &canon_root,
         &canon_root,
@@ -709,15 +979,42 @@ pub fn detect_corpus(root: &Path, max_files: usize) -> Result<Vec<DetectedFile>,
         &mut rules,
         rc.max_text_bytes,
         effective_max_files,
+        check_stage3,
         &mut visited_dirs,
         &mut files,
+        &mut skipped_sensitive,
     )?;
 
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     if effective_max_files > 0 && files.len() > effective_max_files {
         files.truncate(effective_max_files);
     }
-    Ok(files)
+    Ok(DetectionReport {
+        files,
+        skipped_sensitive,
+        used_git: false,
+    })
+}
+
+fn count_files_under_dir(dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 1;
+    };
+    let mut count = 0usize;
+    for entry in rd.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        if meta.is_file() {
+            count += 1;
+        } else if meta.is_dir() {
+            count += count_files_under_dir(&entry.path());
+        }
+    }
+    count.max(1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -728,8 +1025,10 @@ fn walk_dir(
     rules: &mut Vec<IgnoreRule>,
     max_text_bytes: u64,
     max_files: usize,
+    check_stage3: bool,
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<DetectedFile>,
+    skipped_sensitive: &mut usize,
 ) -> Result<(), String> {
     if max_files > 0 && out.len() >= max_files {
         return Ok(());
@@ -785,6 +1084,10 @@ fn walk_dir(
             // Also check resolved relative path for sensitivity.
             if let Ok(target_rel) = canon_target.strip_prefix(canon_root) {
                 let target_rel_str = target_rel.to_string_lossy().replace('\\', "/");
+                if is_secret_path(&target_rel_str) {
+                    *skipped_sensitive += 1;
+                    continue;
+                }
                 if is_sensitive_path(&target_rel_str) {
                     continue;
                 }
@@ -796,13 +1099,17 @@ fn walk_dir(
 
         if target_meta.is_dir() {
             // Stage 1: blocked directory filter
-            if is_sensitive_dir_name(&name) {
+            if is_secret_dir_name(&name) {
+                *skipped_sensitive += count_files_under_dir(&target_path);
+                continue;
+            }
+            if is_blocked_dir_name(&name) {
                 continue;
             }
             if is_ignored(rules, &rel_path, true) {
                 continue;
             }
-            // Linked git worktree exclusion (`graphify-doctrine` §1)
+            // Skip nested linked git worktrees located inside the corpus directory.
             if is_linked_worktree_dir(&target_path) {
                 continue;
             }
@@ -822,8 +1129,10 @@ fn walk_dir(
                 rules,
                 max_text_bytes,
                 max_files,
+                check_stage3,
                 visited_dirs,
                 out,
+                skipped_sensitive,
             )?;
             continue;
         }
@@ -833,6 +1142,10 @@ fn walk_dir(
         }
 
         // Stage 1 + Stage 2 sensitive path / filename filter
+        if is_secret_path(&rel_path) {
+            *skipped_sensitive += 1;
+            continue;
+        }
         if is_sensitive_path(&rel_path) {
             continue;
         }
@@ -856,8 +1169,15 @@ fn walk_dir(
         }
 
         // Stage 3: binary & embedded private-key content filter for text modalities
-        if !is_binary_modality && stage3_blocks_text_content(&target_path) {
-            continue;
+        if check_stage3 && !is_binary_modality {
+            match stage3_check_text_content(&target_path) {
+                Stage3Outcome::Ok => {}
+                Stage3Outcome::Binary => continue,
+                Stage3Outcome::SensitiveKey => {
+                    *skipped_sensitive += 1;
+                    continue;
+                }
+            }
         }
 
         let mtime_ns = mtime_ns_from_meta(&target_meta);
@@ -980,14 +1300,15 @@ mod tests {
     }
 
     #[test]
-    fn resolve_root_repo_handles_linked_worktree_pointer() {
+    fn resolve_root_repo_keeps_linked_worktree_as_its_own_checkout() {
         let tmp = TempDir::new("worktree-root");
         let main_repo = tmp.path().join("main-repo");
         let wt_gitdir = main_repo.join(".git/worktrees/feature-a");
         let wt_checkout = tmp.path().join("feature-a-wt");
+        let wt_nested = wt_checkout.join("src/sub");
 
         fs::create_dir_all(&wt_gitdir).unwrap();
-        fs::create_dir_all(&wt_checkout).unwrap();
+        fs::create_dir_all(&wt_nested).unwrap();
         fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
         fs::write(
             wt_checkout.join(".git"),
@@ -995,9 +1316,30 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = resolve_root_repo(&wt_checkout);
-        let expected = fs::canonicalize(&main_repo).unwrap();
-        assert_eq!(resolved, expected);
+        let expected = fs::canonicalize(&wt_checkout).unwrap();
+        assert_eq!(resolve_root_repo(&wt_checkout), expected);
+        assert_eq!(resolve_root_repo(&wt_nested), expected);
+    }
+
+    #[test]
+    fn sensitive_filter_reports_skipped_sensitive_count() {
+        let tmp = TempDir::new("sensitive-count");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("secrets")).unwrap();
+        fs::write(root.join("src/main.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(root.join("src/secret_store.rs"), "pub fn s() {}\n").unwrap();
+        fs::write(root.join("secrets/api.rs"), "pub fn k() {}\n").unwrap();
+        fs::write(
+            root.join("src/embedded.rs"),
+            "// -----BEGIN RSA PRIVATE KEY-----\n",
+        )
+        .unwrap();
+
+        let report = detect_corpus_report(root, 0).unwrap();
+        let rels: Vec<&str> = report.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["src/main.rs"]);
+        assert_eq!(report.skipped_sensitive, 3);
     }
 
     #[cfg(unix)]

@@ -304,3 +304,458 @@ fn diff_impact_refuses_a_revision_that_is_a_git_option_and_writes_no_file() {
     );
     assert_eq!(fs::read_to_string(&victim).expect("victim"), VICTIM_TEXT);
 }
+
+// ---------------------------------------------------------------------------
+// `--help` only helps, and `atlas build <file>` is refused
+// ---------------------------------------------------------------------------
+
+#[test]
+fn subcommand_help_prints_usage_without_building_and_build_refuses_file() {
+    let scratch = Scratch::new("help-and-file");
+    scratch.two_commit_repo();
+
+    // Running `atlas build --help` (or any subcommand `--help`) must exit 0, print usage,
+    // and leave the store and repository completely untouched.
+    for cmd in [
+        "build",
+        "refresh",
+        "query",
+        "path",
+        "explain",
+        "communities",
+        "god-nodes",
+        "surprises",
+        "questions",
+        "cross-impact",
+        "diff-impact",
+        "global",
+        "prs",
+        "export",
+        "hook",
+        "watch",
+        "ready",
+        "mcp",
+    ] {
+        let out = scratch.atlas(&[cmd, "--help"]);
+        assert_ok(&out, &format!("atlas {cmd} --help"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Usage:"),
+            "atlas {cmd} --help must print usage, got: {stdout}"
+        );
+    }
+    let store_entries: Vec<_> = fs::read_dir(scratch.store()).unwrap().flatten().collect();
+    assert!(
+        store_entries.is_empty(),
+        "--help must not create store entries: {store_entries:?}"
+    );
+    assert!(
+        !scratch.repo().join(".atlas").exists(),
+        "--help must not create .atlas inside repo"
+    );
+
+    // `atlas build <file>` must be refused rather than widened to the parent directory.
+    let file_arg = path_str(&scratch.repo().join("src/a.rs"));
+    let out = scratch.atlas(&["build", &file_arg]);
+    assert!(
+        !out.status.success(),
+        "atlas build <file> must fail, stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is a file"),
+        "expected file refusal error, got: {stderr}"
+    );
+    assert!(
+        fs::read_dir(scratch.store()).unwrap().flatten().count() == 0,
+        "refused file build must write nothing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Zero-setup `atlas_build` + first-read background build + `ready --json`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn atlas_build_and_first_read_background_build_match_wire_contract() {
+    let scratch = Scratch::new("zero-setup");
+    scratch.two_commit_repo();
+    let repo = path_str(&scratch.repo());
+
+    // 1. `ready --json` before build reports `missing` with atlas_build fix and fix_shell.
+    let ready_missing = scratch.atlas(&["ready", "--repo", &repo, "--json"]);
+    assert_ok(&ready_missing, "ready missing");
+    let rj = JsonValue::parse(&String::from_utf8_lossy(&ready_missing.stdout)).unwrap();
+    assert_eq!(rj.get("state").and_then(JsonValue::as_str), Some("missing"));
+    assert_eq!(rj.get("ready").and_then(JsonValue::as_bool), Some(false));
+    assert!(rj
+        .get("fix")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .contains("atlas_build"));
+    assert!(rj
+        .get("fix_shell")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .contains("atlas build"));
+
+    // 2. `--readonly` server with no graph starts nothing and says so.
+    let ro_answers = scratch.mcp(&["--readonly"], &[("atlas_god_nodes", obj(vec![]))]);
+    let (ro_text, ro_err) = answer_text(&ro_answers[0]);
+    assert!(ro_err);
+    assert!(
+        ro_text.starts_with("[not_found]") && ro_text.contains("this server is read-only"),
+        "unexpected readonly answer: {ro_text}"
+    );
+
+    // 3. `atlas_build {estimate_only: true}` returns plain JSON estimate without building.
+    let est_answers = scratch.mcp(
+        &[],
+        &[(
+            "atlas_build",
+            obj(vec![("estimate_only", JsonValue::Bool(true))]),
+        )],
+    );
+    let (est_text, est_err) = answer_text(&est_answers[0]);
+    assert!(!est_err, "estimate_only failed: {est_text}");
+    assert!(
+        !est_text.contains("<stored-data>"),
+        "atlas_build must return plain unfenced JSON: {est_text}"
+    );
+    let est_json = JsonValue::parse(&est_text).expect("parse estimate JSON");
+    assert_eq!(
+        est_json.get("state").and_then(JsonValue::as_str),
+        Some("estimate")
+    );
+    assert!(
+        est_json
+            .get("estimate")
+            .and_then(|e| e.get("files"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0)
+            >= 2
+    );
+
+    // 4. First read call on read-write server starts background build and answers `started: ...`,
+    //    then `atlas_build` joins and finishes cleanly with full report.
+    let rw_answers = scratch.mcp(
+        &[],
+        &[
+            ("atlas_god_nodes", obj(vec![])),
+            (
+                "atlas_build",
+                obj(vec![("wait_seconds", JsonValue::Int(30))]),
+            ),
+            ("atlas_god_nodes", obj(vec![])),
+        ],
+    );
+    let (first_text, first_err) = answer_text(&rw_answers[0]);
+    assert!(first_err, "first read with no graph must be error-shaped");
+    assert!(
+        first_text.starts_with("started: about ")
+            && first_text.contains("ask again with atlas_god_nodes."),
+        "unexpected first-read started message: {first_text}"
+    );
+
+    let (build_text, build_err) = answer_text(&rw_answers[1]);
+    assert!(!build_err, "atlas_build failed: {build_text}");
+    let build_json = JsonValue::parse(&build_text).expect("parse atlas_build JSON");
+    assert_eq!(
+        build_json.get("state").and_then(JsonValue::as_str),
+        Some("done")
+    );
+    let report = build_json.get("report").expect("done answer has report");
+    assert!(report.get("nodes").and_then(JsonValue::as_u64).unwrap_or(0) >= 2);
+    assert!(report
+        .get("analysed_at")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .ends_with('Z'));
+    assert!(report
+        .get("analysed_commit")
+        .and_then(JsonValue::as_str)
+        .map(|s| s.len() >= 40)
+        .unwrap_or(false));
+
+    let (second_text, second_err) = answer_text(&rw_answers[2]);
+    assert!(!second_err, "read after build must succeed: {second_text}");
+    assert!(second_text.contains("god_nodes"));
+
+    // 5. `ready --json` after build reports `ready`, `behind_commits: 0`, and commit SHA.
+    let ready_ok = scratch.atlas(&["ready", "--repo", &repo, "--json"]);
+    assert_ok(&ready_ok, "ready after build");
+    let rj2 = JsonValue::parse(&String::from_utf8_lossy(&ready_ok.stdout)).unwrap();
+    assert_eq!(rj2.get("state").and_then(JsonValue::as_str), Some("ready"));
+    assert_eq!(
+        rj2.get("behind_commits").and_then(JsonValue::as_i64),
+        Some(0)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Per-project store isolation + linked worktrees + git ignore routes + sensitive count
+// ---------------------------------------------------------------------------
+
+#[test]
+fn absolute_atlas_dir_isolates_projects_and_linked_worktree_builds_own_files() {
+    let scratch = Scratch::new("iso-wt");
+    scratch.two_commit_repo();
+    let main_repo = scratch.repo();
+
+    // Create a second independent project sharing the same absolute ATLAS_DIR.
+    let other_repo = scratch.root.join("other");
+    fs::create_dir_all(other_repo.join("src")).unwrap();
+    fs::write(
+        other_repo.join("src/unique_other.rs"),
+        "pub fn only_in_other_project() {}\n",
+    )
+    .unwrap();
+
+    assert_ok(
+        &scratch.atlas(&["build", &path_str(&main_repo)]),
+        "build main",
+    );
+    assert_ok(
+        &scratch.atlas(&["build", &path_str(&other_repo)]),
+        "build other",
+    );
+
+    // Asking about `other_repo` via MCP must never return `main_repo` symbols, and vice versa.
+    let answers = scratch.mcp(
+        &[],
+        &[
+            (
+                "atlas_query_subgraph",
+                obj(vec![
+                    ("query", s("only_in_other_project")),
+                    ("project_dir", s(path_str(&other_repo))),
+                ]),
+            ),
+            (
+                "atlas_query_subgraph",
+                obj(vec![
+                    ("query", s("only_in_other_project")),
+                    ("project_dir", s(path_str(&main_repo))),
+                    ("fuzzy", JsonValue::Bool(false)),
+                ]),
+            ),
+        ],
+    );
+    let (other_text, other_err) = answer_text(&answers[0]);
+    assert!(!other_err);
+    assert!(other_text.contains("only_in_other_project"));
+    let (main_text, main_err) = answer_text(&answers[1]);
+    assert!(!main_err);
+    assert!(
+        main_text.contains("\"node_count\":0"),
+        "main project store leaked symbols from other project: {main_text}"
+    );
+
+    // Linked git worktree: add a commit touching `src/wt_only.rs` exclusively in the worktree.
+    let wt_dir = scratch.root.join("wt-feature");
+    scratch.git(&["worktree", "add", "-q", "-b", "feat-wt", &path_str(&wt_dir)]);
+    fs::write(
+        wt_dir.join("src/wt_only.rs"),
+        "pub fn worktree_only_fn() {}\n",
+    )
+    .unwrap();
+    let wt_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&wt_dir)
+            .args([
+                "-c",
+                "user.name=Atlas Test",
+                "-c",
+                "user.email=atlas@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", scratch.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git in worktree");
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    wt_git(&["add", "-A"]);
+    wt_git(&["commit", "-q", "-m", "worktree commit"]);
+
+    assert_ok(
+        &scratch.atlas(&["build", &path_str(&wt_dir)]),
+        "build worktree",
+    );
+    let wt_answers = scratch.mcp(
+        &[],
+        &[
+            (
+                "atlas_query_subgraph",
+                obj(vec![
+                    ("query", s("worktree_only_fn")),
+                    ("project_dir", s(path_str(&wt_dir))),
+                ]),
+            ),
+            (
+                "atlas_diff_impact",
+                obj(vec![
+                    ("base_ref", s("HEAD~1")),
+                    ("head_ref", s("HEAD")),
+                    ("project_dir", s(path_str(&wt_dir))),
+                ]),
+            ),
+        ],
+    );
+    let (wt_q, wt_q_err) = answer_text(&wt_answers[0]);
+    assert!(
+        !wt_q_err && wt_q.contains("worktree_only_fn"),
+        "got: {wt_q}"
+    );
+    let (wt_diff, wt_diff_err) = answer_text(&wt_answers[1]);
+    assert!(
+        !wt_diff_err && wt_diff.contains("src/wt_only.rs") && !wt_diff.contains("src/a.rs"),
+        "worktree diff-impact must report worktree's own diff: {wt_diff}"
+    );
+}
+
+#[test]
+fn git_ignore_routes_sensitive_count_and_storage_defaults_hold() {
+    let scratch = Scratch::new("ignore-routes");
+    scratch.git(&["init", "-q", "-b", "main"]);
+
+    // Global gitignore configured in the scratch gitconfig.
+    let global_ignore = scratch.root.join("global_gitignore");
+    fs::write(&global_ignore, "ignored_global.rs\n").unwrap();
+    let global_ignore_str = path_str(&global_ignore).replace('\\', "/");
+    fs::write(
+        scratch.root.join("gitconfig"),
+        format!("[core]\n\texcludesFile = {global_ignore_str}\n"),
+    )
+    .unwrap();
+
+    // `.gitignore` and `.git/info/exclude`.
+    scratch.write(".gitignore", "ignored_dotgit.rs\n");
+    fs::write(
+        scratch.repo().join(".git/info/exclude"),
+        ".swarmwork/\nignored_exclude.rs\n",
+    )
+    .unwrap();
+
+    scratch.write("src/kept.rs", "pub fn kept_fn() {}\n");
+    scratch.write("src/secret_keys.rs", "pub fn hidden_secret() {}\n");
+    scratch.write("ignored_dotgit.rs", "pub fn ig1() {}\n");
+    scratch.write("ignored_exclude.rs", "pub fn ig2() {}\n");
+    scratch.write("ignored_global.rs", "pub fn ig3() {}\n");
+    scratch.write(".swarmwork/note.md", "# Brief\n");
+
+    let repo = path_str(&scratch.repo());
+    let build = scratch.atlas(&["build", &repo, "--json"]);
+    assert_ok(&build, "build with ignore routes");
+    let bj = JsonValue::parse(&String::from_utf8_lossy(&build.stdout)).unwrap();
+    assert_eq!(
+        bj.get("skipped_sensitive").and_then(JsonValue::as_u64),
+        Some(1),
+        "build report must count dropped sensitive files: {bj:?}"
+    );
+    assert_eq!(
+        bj.get("file_count").and_then(JsonValue::as_u64),
+        Some(1),
+        "only src/kept.rs should be indexed (all 3 gitignore routes excluded): {bj:?}"
+    );
+
+    let out_dir = PathBuf::from(bj.get("out_dir").and_then(JsonValue::as_str).unwrap());
+    assert!(out_dir.join("atlas.bin").exists());
+    assert!(
+        !out_dir.join("graph.json").exists(),
+        "graph.json must not be written by default"
+    );
+    assert!(
+        !out_dir.join("cache").exists(),
+        "unused cache/ directory must not be written"
+    );
+
+    // Explicit `--json-graph` writes graph.json on demand.
+    assert_ok(
+        &scratch.atlas(&["build", &repo, "--json-graph", "--force"]),
+        "build --json-graph",
+    );
+    assert!(out_dir.join("graph.json").exists());
+}
+
+#[test]
+fn behind_head_reports_staleness_or_refreshes_inline_and_honest_flags_hold() {
+    let scratch = Scratch::new("behind-and-flags");
+    scratch.two_commit_repo();
+    let repo = path_str(&scratch.repo());
+    assert_ok(&scratch.atlas(&["build", &repo]), "initial build");
+    let old_sha = scratch.git(&["rev-parse", "HEAD"]);
+
+    // Advance HEAD by one commit.
+    scratch.write("src/c.rs", "pub fn delta() {}\n");
+    scratch.commit_all("three");
+    let new_sha = scratch.git(&["rev-parse", "HEAD"]);
+
+    // 1. `ready --json` reports stale and behind_commits = 1.
+    let ready = scratch.atlas(&["ready", "--repo", &repo, "--json"]);
+    assert_ok(&ready, "ready stale");
+    let rj = JsonValue::parse(&String::from_utf8_lossy(&ready.stdout)).unwrap();
+    assert_eq!(rj.get("state").and_then(JsonValue::as_str), Some("stale"));
+    assert_eq!(
+        rj.get("behind_commits").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        rj.get("analysed_commit").and_then(JsonValue::as_str),
+        Some(old_sha.as_str())
+    );
+
+    // 2. Read-only server cannot rebuild, so it answers from old graph WITH behind_commits.
+    let ro = scratch.mcp(&["--readonly"], &[("atlas_graph_stats", obj(vec![]))]);
+    let (ro_text, ro_err) = answer_text(&ro[0]);
+    assert!(!ro_err, "readonly stats failed: {ro_text}");
+    assert!(
+        ro_text.contains("\"behind_commits\":1") && ro_text.contains(&old_sha),
+        "readonly answer behind HEAD must include behind_commits and analysed_commit: {ro_text}"
+    );
+
+    // 3. Read-write server refreshes inline because this small repo builds in <5s.
+    let rw = scratch.mcp(
+        &[],
+        &[
+            ("atlas_graph_stats", obj(vec![])),
+            (
+                "atlas_cross_impact",
+                obj(vec![("target", s("no_such_symbol_zzz"))]),
+            ),
+        ],
+    );
+    let (rw_stats, rw_err) = answer_text(&rw[0]);
+    assert!(!rw_err, "rw stats failed: {rw_stats}");
+    assert!(
+        rw_stats.contains(&new_sha) && !rw_stats.contains("\"behind_commits\""),
+        "cheap inline refresh should update graph to HEAD and omit behind_commits: {rw_stats}"
+    );
+
+    // 4. Unknown target in `atlas_cross_impact` is an error, not affected_count: 0.
+    let (ci_text, ci_err) = answer_text(&rw[1]);
+    assert!(ci_err, "unknown target must error: {ci_text}");
+    assert!(
+        ci_text.contains("unknown target"),
+        "expected unknown target message: {ci_text}"
+    );
+
+    // 5. CLI `--low-priority` is refused honestly; unknown target exits non-zero.
+    let lp = scratch.atlas(&["refresh", &repo, "--low-priority"]);
+    assert!(!lp.status.success(), "--low-priority must be refused");
+    assert!(String::from_utf8_lossy(&lp.stderr).contains("--low-priority was removed"));
+
+    let ci_cli = scratch.atlas(&["cross-impact", "no_such_symbol_zzz", "--repo", &repo]);
+    assert!(
+        !ci_cli.status.success(),
+        "unknown target CLI must exit non-zero"
+    );
+}

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::detect::plain_path_string;
 use crate::types::{AtlasEdge, AtlasGraph, AtlasNode, DiffImpactReport, NodeKind};
 use crate::velum::json::JsonValue;
 use crate::velum::os_tools::run_with_deadline;
@@ -66,39 +67,78 @@ fn normalize_rel_path(path: &str) -> String {
         .to_string()
 }
 
-fn resolve_target_nodes(graph: &AtlasGraph, targets: &[String]) -> Vec<u32> {
+fn resolve_single_target(graph: &AtlasGraph, raw: &str) -> Vec<u32> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Vec::new();
+    }
+    if let Some(&id) = graph.id_to_idx.get(t) {
+        return vec![id];
+    }
+    let tl = t.to_ascii_lowercase();
+    let tnorm = normalize_rel_path(t);
+    let mut out: BTreeSet<u32> = BTreeSet::new();
+    for node in &graph.nodes {
+        if node.canonical_id.to_ascii_lowercase() == tl
+            || node.label.to_ascii_lowercase() == tl
+            || (!node.source_file.is_empty() && normalize_rel_path(&node.source_file) == tnorm)
+        {
+            out.insert(node.id);
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn resolve_target_nodes_checked(graph: &AtlasGraph, targets: &[String]) -> (Vec<u32>, Vec<String>) {
     let mut matched: BTreeSet<u32> = BTreeSet::new();
+    let mut unknown: Vec<String> = Vec::new();
     for raw in targets {
         let t = raw.trim();
         if t.is_empty() {
             continue;
         }
-        if let Some(&id) = graph.id_to_idx.get(t) {
-            matched.insert(id);
-            continue;
-        }
-        let tl = t.to_ascii_lowercase();
-        let tnorm = normalize_rel_path(t);
-        for node in &graph.nodes {
-            if node.canonical_id.to_ascii_lowercase() == tl
-                || node.label.to_ascii_lowercase() == tl
-                || (!node.source_file.is_empty() && normalize_rel_path(&node.source_file) == tnorm)
-            {
-                matched.insert(node.id);
-            }
+        let hits = resolve_single_target(graph, t);
+        if hits.is_empty() {
+            unknown.push(t.to_string());
+        } else {
+            matched.extend(hits);
         }
     }
-    matched.into_iter().collect()
+    (matched.into_iter().collect(), unknown)
+}
+
+/// Checked variant of [`cross_impact`]: returns an error when any requested target matches
+/// no node in the graph instead of silently returning `affected_count: 0`.
+pub fn try_cross_impact(
+    graph: &AtlasGraph,
+    target_nodes: &[String],
+    max_hops: usize,
+) -> Result<JsonValue, String> {
+    let (seeds, unknown) = resolve_target_nodes_checked(graph, target_nodes);
+    if !unknown.is_empty() {
+        return Err(format!(
+            "unknown target(s) not found in graph: {} (use atlas_query_subgraph to find exact symbol or file names)",
+            unknown.join(", ")
+        ));
+    }
+    if seeds.is_empty() {
+        return Err("no targets provided".to_string());
+    }
+    Ok(cross_impact_from_seeds(graph, &seeds, max_hops))
 }
 
 /// Compute cross-modal (code <-> SQL <-> Terraform <-> Markdown/ADR <-> COBOL) and cross-repo
 /// blast radius with bidirectional method-override propagation (`implements`/`dispatches_to`/`inherits`).
 pub fn cross_impact(graph: &AtlasGraph, target_nodes: &[String], max_hops: usize) -> JsonValue {
-    let seeds = resolve_target_nodes(graph, target_nodes);
+    let (seeds, _) = resolve_target_nodes_checked(graph, target_nodes);
+    cross_impact_from_seeds(graph, &seeds, max_hops)
+}
+
+fn cross_impact_from_seeds(graph: &AtlasGraph, seeds: &[u32], max_hops: usize) -> JsonValue {
     let mut visited_hop: HashMap<u32, usize> = HashMap::new();
     let mut queue: VecDeque<(u32, usize)> = VecDeque::new();
 
-    for &sid in &seeds {
+    for &sid in seeds {
         visited_hop.insert(sid, 0);
         queue.push_back((sid, 0));
     }
@@ -536,15 +576,13 @@ pub fn resolve_commit(repo_root: &Path, what: &str, name: &str) -> Result<String
             "{what} holds a control character: pass a branch, a tag or a commit id"
         ));
     }
-    let root_str = repo_root
-        .to_str()
-        .ok_or_else(|| "the project path is not valid UTF-8".to_string())?;
+    let root_str = plain_path_string(repo_root);
     let peeled = format!("{name}^{{commit}}");
     let out = run_with_deadline(
         "git",
         &[
             "-C",
-            root_str,
+            &root_str,
             "rev-parse",
             "--verify",
             "--quiet",
@@ -621,15 +659,13 @@ pub fn diff_impact_between(
     range: &CommitRange,
     prev_graph: Option<&AtlasGraph>,
 ) -> Result<DiffImpactReport, String> {
-    let root_str = repo_root
-        .to_str()
-        .ok_or_else(|| "the project path is not valid UTF-8".to_string())?;
+    let root_str = plain_path_string(repo_root);
     // Only the commit ids `rev-parse` printed reach `git diff`, never a caller's text.
     let three_dot = format!("{}...{}", range.base_commit, range.head_commit);
-    let stdout_bytes = match git_changed_files(root_str, &[&three_dot]) {
+    let stdout_bytes = match git_changed_files(&root_str, &[&three_dot]) {
         Ok(bytes) => bytes,
         // The two commits share no ancestor: compare them directly.
-        Err(_) => git_changed_files(root_str, &[&range.base_commit, &range.head_commit]).map_err(
+        Err(_) => git_changed_files(&root_str, &[&range.base_commit, &range.head_commit]).map_err(
             |stderr| {
                 format!(
                     "git diff failed for {}..{}: {stderr}",

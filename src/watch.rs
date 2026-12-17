@@ -1,7 +1,7 @@
-//! Strictly opt-in debounced file watcher (`atlas watch`) with inode-race-safe lockfile,
-//! contention queue draining, and incremental cache-backed rebuilds.
+//! Strictly opt-in debounced file watcher (`atlas watch`) with inode-race-safe lockfile
+//! and contention queue draining.
 //!
-//! Never launched automatically: HEAD-move low-priority refresh (`hooks.rs`) is the default.
+//! Never launched automatically: HEAD-move refresh (`hooks.rs`) is the default.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -246,6 +246,7 @@ pub fn watch_repo(
                         exclude_hubs: cfg.exclude_hubs,
                         force: cfg.force,
                         deterministic: false,
+                        write_json_graph: false,
                     };
                     let _ = build_and_save_repo(&canonical_root, out_dir, &build_opts)?;
                     report.rebuilds += 1;

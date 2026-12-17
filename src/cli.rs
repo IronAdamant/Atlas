@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::analytics::{find_surprising_connections, generate_questions};
+use crate::build_jobs::{is_build_lock_active, read_build_state, record_completed_build};
 use crate::detect::resolve_root_repo;
 use crate::export_formats::{
     export_cypher, export_graphml, export_json_canvas, export_obsidian, export_svg,
@@ -24,14 +25,14 @@ use crate::global::{
     save_global_graph,
 };
 use crate::hooks::{
-    build_and_save_repo, check_staleness, hooks_status, install_hooks, load_existing_graph,
-    refresh_if_stale, resolve_atlas_dir, uninstall_hooks, BuildOptions, RefreshOptions,
-    ATLAS_BIN_NAME,
+    build_and_save_repo, check_behind_head, check_staleness, count_commits_behind,
+    format_iso8601_utc, hooks_status, install_hooks, load_existing_graph, refresh_if_stale,
+    resolve_atlas_dir, uninstall_hooks, BuildOptions, RefreshOptions, ATLAS_BIN_NAME,
 };
-use crate::impact::{cross_impact, diff_impact};
+use crate::impact::{diff_impact, try_cross_impact};
 use crate::mcp::{is_mem_harness_mode, run_mcp_server};
 use crate::mem_harness::read_learning_overlay;
-use crate::prs::analyze_repo_prs;
+use crate::prs::{analyze_pr_conflicts, PrFiles};
 use crate::query::{explain_concept, query_subgraph, shortest_path};
 use crate::types::AtlasGraph;
 use crate::velum::json::JsonValue;
@@ -171,7 +172,7 @@ pub fn build_ready_json(repo_root: &Path) -> JsonValue {
             ledger.push(entry.to_json());
         }
     }
-    for bin_name in ["git", "gh", "pdftotext", "cypher-shell", "redis-cli"] {
+    for bin_name in ["git", "pdftotext", "cypher-shell", "redis-cli"] {
         let already = loaded_graph
             .as_ref()
             .map(|g| g.tool_ledger.iter().any(|e| e.tool == bin_name))
@@ -193,14 +194,68 @@ pub fn build_ready_json(repo_root: &Path) -> JsonValue {
         .filter(|&v| v > 0)
         .or(staleness.built_at_ms);
 
-    let (c1_state, c1_fix) = if !staleness.graph_exists {
-        ("missing", Some("atlas build .".to_string()))
-    } else if staleness.stale {
-        ("stale", Some("atlas refresh --if-stale".to_string()))
-    } else {
-        ("ready", None)
+    let analysed_at = built_at_ms.map(format_iso8601_utc);
+    let analysed_commit = loaded_graph.as_ref().and_then(|g| g.head_sha.clone());
+    let behind_info = loaded_graph
+        .as_ref()
+        .and_then(|g| check_behind_head(&canonical, g));
+    let behind_commits: Option<i64> = match (&behind_info, &analysed_commit) {
+        (Some(info), _) => info.behind_commits,
+        (None, Some(sha)) => count_commits_behind(&canonical, sha),
+        (None, None) => None,
     };
-    let c1_summary = if let Some(ref g) = loaded_graph {
+    let is_stale = staleness.stale || behind_info.is_some();
+
+    let build_state = read_build_state(&atlas_dir);
+    let is_building = is_build_lock_active(&atlas_dir)
+        || build_state
+            .as_ref()
+            .map(|s| s.state == "running")
+            .unwrap_or(false);
+    let build_failed = !is_building
+        && build_state
+            .as_ref()
+            .map(|s| s.state == "failed")
+            .unwrap_or(false);
+
+    let root_display = canonical.to_string_lossy().into_owned();
+    let (c1_state, c1_fix, fix_shell) = if is_building {
+        (
+            "building",
+            Some("wait for the running build to finish and call atlas_build".to_string()),
+            None,
+        )
+    } else if !staleness.graph_exists && build_failed {
+        (
+            "failed",
+            Some("call atlas_build to try again".to_string()),
+            Some(format!("atlas build {root_display}")),
+        )
+    } else if !staleness.graph_exists {
+        (
+            "missing",
+            Some("call atlas_build (any atlas read tool also starts the build)".to_string()),
+            Some(format!("atlas build {root_display}")),
+        )
+    } else if is_stale {
+        (
+            "stale",
+            Some("call atlas_build or run atlas refresh --if-stale".to_string()),
+            Some(format!("atlas refresh --if-stale {root_display}")),
+        )
+    } else {
+        ("ready", None, None)
+    };
+
+    let c1_summary = if is_building {
+        "build in progress".to_string()
+    } else if !staleness.graph_exists && build_failed {
+        let err = build_state
+            .as_ref()
+            .and_then(|s| s.error.as_deref())
+            .unwrap_or("build failed");
+        format!("last build failed: {err}")
+    } else if let Some(ref g) = loaded_graph {
         format!(
             "{} ({} nodes, {} edges, {} communities)",
             staleness.reason,
@@ -212,7 +267,7 @@ pub fn build_ready_json(repo_root: &Path) -> JsonValue {
         staleness.reason.clone()
     };
 
-    JsonValue::object(vec![
+    let mut entries = vec![
         ("ready", JsonValue::Bool(staleness.graph_exists)),
         ("state", JsonValue::Str(c1_state.to_string())),
         ("summary", JsonValue::Str(c1_summary)),
@@ -224,19 +279,44 @@ pub fn build_ready_json(repo_root: &Path) -> JsonValue {
             },
         ),
         (
+            "fix_shell",
+            match fix_shell {
+                Some(f) => JsonValue::Str(f),
+                None => JsonValue::Null,
+            },
+        ),
+        (
             "version",
             JsonValue::Str(env!("CARGO_PKG_VERSION").to_string()),
         ),
-        (
-            "repo_root",
-            JsonValue::Str(canonical.to_string_lossy().into_owned()),
-        ),
+        ("repo_root", JsonValue::Str(root_display)),
         (
             "atlas_dir",
             JsonValue::Str(atlas_dir.to_string_lossy().into_owned()),
         ),
-        ("stale", JsonValue::Bool(staleness.stale)),
+        ("stale", JsonValue::Bool(is_stale)),
         ("staleness_reason", JsonValue::Str(staleness.reason)),
+        (
+            "behind_commits",
+            match behind_commits {
+                Some(v) => JsonValue::Int(v),
+                None => JsonValue::Null,
+            },
+        ),
+        (
+            "analysed_at",
+            match analysed_at {
+                Some(s) => JsonValue::Str(s),
+                None => JsonValue::Null,
+            },
+        ),
+        (
+            "analysed_commit",
+            match analysed_commit {
+                Some(s) => JsonValue::Str(s),
+                None => JsonValue::Null,
+            },
+        ),
         (
             "built_at_ms",
             match built_at_ms {
@@ -258,7 +338,40 @@ pub fn build_ready_json(repo_root: &Path) -> JsonValue {
         ("mem_harness_mode", JsonValue::Bool(is_mem_harness_mode())),
         ("hooks", hooks.to_json()),
         ("tool_ledger", JsonValue::Array(ledger)),
-    ])
+    ];
+
+    if is_building || build_failed {
+        let (b_state, elapsed, est_secs, err) = match &build_state {
+            Some(st) => (
+                if is_building {
+                    "running"
+                } else {
+                    st.state.as_str()
+                },
+                st.elapsed_seconds(),
+                st.estimate.seconds,
+                st.error.clone(),
+            ),
+            None => ("running", 0, 1, None),
+        };
+        entries.push((
+            "build",
+            JsonValue::object(vec![
+                ("state", JsonValue::Str(b_state.to_string())),
+                ("elapsed_seconds", JsonValue::Int(elapsed as i64)),
+                ("estimate_seconds", JsonValue::Int(est_secs as i64)),
+                (
+                    "error",
+                    match err {
+                        Some(e) => JsonValue::Str(e),
+                        None => JsonValue::Null,
+                    },
+                ),
+            ]),
+        ));
+    }
+
+    JsonValue::object(entries)
 }
 
 fn default_repo() -> PathBuf {
@@ -311,30 +424,158 @@ fn load_repo_graph(repo: &Path) -> Result<(PathBuf, AtlasGraph), String> {
 fn print_help() {
     println!(
         "atlas {} — Zero-dependency pure-std Rust multi-modal & cross-repo knowledge graph engine\n\n\
-USAGE:\n  atlas <command> [options]\n\n\
+USAGE:\n  atlas <command> [options]\n  atlas <command> --help\n\n\
 COMMANDS:\n  \
-build [path] [--out <dir>] [--max-files <n>] [--exclude-hubs] [--force] [--json]\n  \
-refresh [path] [--if-stale] [--low-priority] [--force] [--out <dir>] [--json]\n  \
-query <query> [--repo <path>] [--max-nodes <n>] [--max-chars <n>] [--no-fuzzy] [--json]\n  \
-path <source> <target> [--repo <path>] [--max-depth <n>] [--json]\n  \
-explain <query> [--repo <path>] [--json]\n  \
-communities [--repo <path>] [--limit <n>] [--json]\n  \
-god-nodes [--repo <path>] [--limit <n>] [--json]\n  \
-surprises [--repo <path>] [--limit <n>] [--json]\n  \
-questions [--repo <path>] [--limit <n>] [--json]\n  \
-cross-impact <target...> [--repo <path>] [--max-hops <n>] [--json]\n  \
-diff-impact [--base <ref>] [--head <ref>] [--repo <path>] [--json]\n  \
+build [dir] [--out <dir>] [--max-files <n>] [--exclude-hubs] [--force] [--json-graph] [--json]\n  \
+refresh [dir] [--if-stale] [--force] [--out <dir>] [--json-graph] [--json]\n  \
+query <query> [--repo <dir>] [--max-nodes <n>] [--max-chars <n>] [--no-fuzzy] [--json]\n  \
+path <source> <target> [--repo <dir>] [--max-depth <n>] [--json]\n  \
+explain <query> [--repo <dir>] [--json]\n  \
+communities [--repo <dir>] [--limit <n>] [--json]\n  \
+god-nodes [--repo <dir>] [--limit <n>] [--json]\n  \
+surprises [--repo <dir>] [--limit <n>] [--json]\n  \
+questions [--repo <dir>] [--limit <n>] [--json]\n  \
+cross-impact <target...> [--repo <dir>] [--max-hops <n>] [--json]\n  \
+diff-impact [--base <ref>] [--head <ref>] [--repo <dir>] [--json]\n  \
 global build <repo...> [--out <path>] [--json]\n  \
 global query <query> [--repo-filter <name>] [--limit <n>] [--graph <path>] [--json]\n  \
-prs [--repo <path>] [--limit <n>] [--json]\n  \
-export --format report|html|gfy1|callflow|tree|wiki|obsidian|canvas|graphml|svg|cypher|all [--repo <path>] [--out <dir>] [--json]\n  \
-hook install|uninstall|status [--repo <path>] [--json]\n  \
-watch [path] [--out <dir>] [--debounce-ms <n>] [--poll-ms <n>] [--max-cycles <n>] [--json]\n  \
-ready [--repo <path>] [--json]\n  \
-mcp [--repo <path>] [--readonly] [--http <addr>]\n  \
-version | help",
+prs --input <prs.json> [--repo <dir>] [--json]\n  \
+export --format report|html|gfy1|callflow|tree|wiki|obsidian|canvas|graphml|svg|cypher|all [--repo <dir>] [--out <dir>] [--json]\n  \
+hook install|uninstall|status [--repo <dir>] [--json]\n  \
+watch [dir] [--out <dir>] [--debounce-ms <n>] [--poll-ms <n>] [--max-cycles <n>] [--json]\n  \
+ready [--repo <dir>] [--json]\n  \
+mcp [--repo <dir>] [--readonly] [--http <addr>]\n  \
+version | help [command]",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn command_help_text(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "build" => {
+            "Usage: atlas build [dir] [options]\n\n\
+Build the Atlas knowledge graph for a repository or directory (refuses single files).\n\n\
+Options:\n  \
+--repo <dir>       Repository or folder to build (default: current directory)\n  \
+--out <dir>        Explicit store directory (default: $ATLAS_DIR/<project-key> or <dir>/.atlas)\n  \
+--max-files <n>    Maximum files to index (default: 10000)\n  \
+--exclude-hubs     Exclude high-degree hub nodes during community clustering\n  \
+--force            Overwrite even if the new graph shrinks sharply\n  \
+--json-graph       Also write graph.json alongside atlas.bin\n  \
+--deterministic    Omit wall-clock timestamp and HEAD SHA for reproducible output\n  \
+--json             Print build summary as JSON"
+        }
+        "refresh" => {
+            "Usage: atlas refresh [dir] [options]\n\n\
+Rebuild the graph if HEAD moved since the last build.\n\n\
+Options:\n  \
+--repo <dir>       Repository or folder to refresh (default: current directory)\n  \
+--if-stale         Skip rebuild if HEAD has not moved since the last build\n  \
+--force            Overwrite even if the new graph shrinks sharply\n  \
+--out <dir>        Explicit store directory\n  \
+--max-files <n>    Maximum files to index (default: 10000)\n  \
+--exclude-hubs     Exclude high-degree hubs during clustering\n  \
+--json-graph       Also write graph.json alongside atlas.bin\n  \
+--json             Print refresh outcome as JSON"
+        }
+        "query" => {
+            "Usage: atlas query <query> [--repo <dir>] [--max-nodes <n>] [--max-chars <n>] [--no-fuzzy] [--json]\n\n\
+Return the matched architectural subgraph for a concept, file, or symbol."
+        }
+        "path" => {
+            "Usage: atlas path <source> <target> [--repo <dir>] [--max-depth <n>] [--json]\n\n\
+Find the shortest architectural path between two symbols or files."
+        }
+        "explain" => {
+            "Usage: atlas explain <query> [--repo <dir>] [--json]\n\n\
+Explain a symbol, file, or concept with its neighborhood and community."
+        }
+        "communities" => {
+            "Usage: atlas communities [--repo <dir>] [--limit <n>] [--json]\n\n\
+List architectural communities (subsystems) detected in the graph."
+        }
+        "god-nodes" => {
+            "Usage: atlas god-nodes [--repo <dir>] [--limit <n>] [--json]\n\n\
+List high-centrality bridge and hub nodes in the graph."
+        }
+        "surprises" => {
+            "Usage: atlas surprises [--repo <dir>] [--limit <n>] [--json]\n\n\
+List unexpected cross-community and cross-modal edges."
+        }
+        "questions" => {
+            "Usage: atlas questions [--repo <dir>] [--limit <n>] [--json]\n\n\
+List architectural review questions derived from graph structure."
+        }
+        "cross-impact" => {
+            "Usage: atlas cross-impact <target...> [--repo <dir>] [--max-hops <n>] [--json]\n\n\
+Compute cross-modal and cross-repo blast radius for one or more known targets."
+        }
+        "diff-impact" => {
+            "Usage: atlas diff-impact [--base <ref>] [--head <ref>] [--repo <dir>] [--prev <path>] [--json]\n\n\
+Audit local git diff subsystem impact and God-Node growth (100% offline)."
+        }
+        "global" => {
+            "Usage:\n  atlas global build <repo...> [--out <path>] [--json]\n  \
+atlas global query <query> [--repo-filter <name>] [--limit <n>] [--graph <path>] [--json]\n\n\
+Build or query a cross-repo global graph."
+        }
+        "prs" => {
+            "Usage: atlas prs --input <prs.json> [--repo <dir>] [--json]\n\n\
+Analyze subsystem conflicts across explicit PR file sets from a local JSON file (offline)."
+        }
+        "export" => {
+            "Usage: atlas export --format <fmt> [--repo <dir>] [--out <dir>] [--json]\n\n\
+Export graph artifacts (report|html|gfy1|callflow|tree|wiki|obsidian|canvas|graphml|svg|cypher|all)."
+        }
+        "hook" => {
+            "Usage: atlas hook install|uninstall|status [--repo <dir>] [--json]\n\n\
+Manage deterministic Git hooks (post-commit, post-checkout, post-merge, post-rewrite)."
+        }
+        "watch" => {
+            "Usage: atlas watch [dir] [--out <dir>] [--debounce-ms <n>] [--poll-ms <n>] [--max-cycles <n>] [--json]\n\n\
+Opt-in debounced file watcher that rebuilds on corpus changes."
+        }
+        "ready" => {
+            "Usage: atlas ready [--repo <dir>] [--json]\n\n\
+Report graph readiness, store location, staleness, behind_commits, and build state."
+        }
+        "mcp" => {
+            "Usage: atlas mcp [--repo <dir>] [--readonly] [--http <addr>]\n\n\
+Start the Atlas MCP server over stdio (default) or local HTTP."
+        }
+        "version" => "Usage: atlas version\n\nPrint the Atlas version.",
+        _ => return None,
+    })
+}
+
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--help" || a == "-h")
+}
+
+fn require_dir_target(path: &Path, action: &str) -> Result<(), String> {
+    if path.is_file() {
+        return Err(format!(
+            "'{}' is a file, not a directory: pass the repository or folder path to {action}",
+            path.display()
+        ));
+    }
+    if !path.exists() {
+        return Err(format!("path does not exist: {}", path.display()));
+    }
+    if !path.is_dir() {
+        return Err(format!("path is not a directory: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// Top-level CLI dispatcher returning a POSIX exit code.
@@ -345,11 +586,29 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
     let rest = &args[1..];
 
-    let res: Result<(), String> = match cmd {
-        "help" | "--help" | "-h" => {
-            print_help();
-            Ok(())
+    if matches!(cmd, "help" | "--help" | "-h") {
+        if let Some(sub) = rest.first().map(String::as_str) {
+            if let Some(text) = command_help_text(sub) {
+                println!("{text}");
+                return 0;
+            }
+            eprintln!("atlas error: unknown subcommand '{sub}' (run `atlas help`)");
+            return 1;
         }
+        print_help();
+        return 0;
+    }
+
+    if wants_help(rest) {
+        if let Some(text) = command_help_text(cmd) {
+            println!("{text}");
+            return 0;
+        }
+        eprintln!("atlas error: unknown subcommand '{cmd}' (run `atlas help`)");
+        return 1;
+    }
+
+    let res: Result<(), String> = match cmd {
         "version" | "--version" | "-V" => {
             println!("atlas {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -390,6 +649,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         .or_else(|| pos.first().cloned())
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
+    require_dir_target(&repo, "build")?;
     let canonical = resolve_root_repo(&repo);
     let out_dir = flag_value(args, "--out")
         .map(PathBuf::from)
@@ -402,43 +662,61 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         exclude_hubs: has_flag(args, "--exclude-hubs"),
         force: has_flag(args, "--force"),
         deterministic: has_flag(args, "--deterministic"),
+        write_json_graph: has_flag(args, "--json-graph"),
     };
     let summary = build_and_save_repo(&canonical, &out_dir, &opts)?;
+    record_completed_build(&out_dir, &summary);
     if has_flag(args, "--json") {
         println!("{}", summary.to_json().to_json_pretty());
     } else {
+        let sensitive_note = if summary.skipped_sensitive > 0 {
+            format!(", skipped {} sensitive", summary.skipped_sensitive)
+        } else {
+            String::new()
+        };
         println!(
-            "Built Atlas graph for '{}' in {}ms: {} nodes, {} edges, {} communities, {} god nodes -> {}",
+            "Built Atlas graph for '{}' in {}ms: {} files{}, {} nodes, {} edges, {} communities, {} god nodes -> {} ({})",
             summary.repo_name,
             summary.duration_ms,
+            summary.file_count,
+            sensitive_note,
             summary.node_count,
             summary.edge_count,
             summary.community_count,
             summary.god_node_count,
-            summary.out_dir.display()
+            summary.out_dir.display(),
+            format_bytes_human(summary.store_bytes)
         );
     }
     Ok(())
 }
 
 fn cmd_refresh(args: &[String]) -> Result<(), String> {
+    if has_flag(args, "--low-priority") {
+        return Err(
+            "--low-priority was removed because Atlas does not alter OS process priority; \
+             wrap the command with `nice -n 19` (Unix) or `Start-Process -Priority` (Windows)"
+                .to_string(),
+        );
+    }
     let pos = positional_args(args, &["--out", "--max-files", "--repo"]);
     let repo = flag_value(args, "--repo")
         .or_else(|| pos.first().cloned())
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
+    require_dir_target(&repo, "refresh")?;
     let canonical = resolve_root_repo(&repo);
     let out_dir = flag_value(args, "--out")
         .map(PathBuf::from)
         .unwrap_or_else(|| resolve_atlas_dir(&canonical));
     let opts = RefreshOptions {
         if_stale: has_flag(args, "--if-stale"),
-        low_priority: has_flag(args, "--low-priority"),
         force: has_flag(args, "--force"),
         max_files: flag_value(args, "--max-files")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(10_000),
         exclude_hubs: has_flag(args, "--exclude-hubs"),
+        write_json_graph: has_flag(args, "--json-graph"),
     };
     let outcome = refresh_if_stale(&canonical, &out_dir, &opts)?;
     if has_flag(args, "--json") {
@@ -450,8 +728,12 @@ fn cmd_refresh(args: &[String]) -> Result<(), String> {
         );
     } else {
         println!(
-            "Refreshed graph ({}) in {}ms: {} nodes, {} edges",
-            outcome.reason, outcome.duration_ms, outcome.node_count, outcome.edge_count
+            "Refreshed graph ({}) in {}ms: {} nodes, {} edges -> {}",
+            outcome.reason,
+            outcome.duration_ms,
+            outcome.node_count,
+            outcome.edge_count,
+            out_dir.display()
         );
     }
     Ok(())
@@ -710,7 +992,7 @@ fn cmd_cross_impact(args: &[String]) -> Result<(), String> {
     let max_hops = flag_value(args, "--max-hops")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(3);
-    let out = cross_impact(&graph, &targets, max_hops);
+    let out = try_cross_impact(&graph, &targets, max_hops)?;
     println!("{}", out.to_json_pretty());
     Ok(())
 }
@@ -805,14 +1087,59 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_prs(args: &[String]) -> Result<(), String> {
+    let Some(input_path) = flag_value(args, "--input") else {
+        return Err(
+            "live GitHub PR fetching via `gh` was removed (Atlas is strictly local/offline); \
+             pass `--input <prs.json>` to analyze local PR file lists"
+                .to_string(),
+        );
+    };
     let repo = flag_value(args, "--repo")
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
-    let limit = flag_value(args, "--limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(20);
-    let (canonical, graph) = load_repo_graph(&repo)?;
-    let out = analyze_repo_prs(&graph, &canonical, limit);
+    let raw = fs::read_to_string(&input_path).map_err(|e| format!("read {}: {e}", input_path))?;
+    let parsed = JsonValue::parse(&raw).map_err(|e| format!("parse {}: {e}", input_path))?;
+    let items = parsed
+        .as_array()
+        .ok_or_else(|| "prs input must be a JSON array of PR objects".to_string())?;
+    let prs: Vec<PrFiles> = items
+        .iter()
+        .map(|item| PrFiles {
+            number: item.get("number").and_then(JsonValue::as_u64).unwrap_or(0),
+            title: item
+                .get("title")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            author: item
+                .get("author")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            head_ref: item
+                .get("head_ref")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            base_ref: item
+                .get("base_ref")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            files: item
+                .get("files")
+                .and_then(JsonValue::as_array)
+                .map(|fs| {
+                    fs.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+        .collect();
+    let (_canonical, graph) = load_repo_graph(&repo)?;
+    let out = analyze_pr_conflicts(&graph, &prs);
     println!("{}", out.to_json_pretty());
     Ok(())
 }
@@ -893,6 +1220,7 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
         .or_else(|| pos.first().cloned())
         .map(PathBuf::from)
         .unwrap_or_else(default_repo);
+    require_dir_target(&repo, "watch")?;
     let canonical = resolve_root_repo(&repo);
     let out_dir = flag_value(args, "--out")
         .map(PathBuf::from)

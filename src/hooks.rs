@@ -1,5 +1,5 @@
-//! HEAD-move low-priority background refresh default (`graphify-doctrine` §5),
-//! `<1ms` staleness checks, single-flight locking, and 4 deterministic detached Git hooks
+//! HEAD-move background refresh, `<1ms` staleness checks, single-flight locking,
+//! per-project store keying, and 4 deterministic detached Git hooks
 //! (`post-commit`, `post-checkout`, `post-merge`, `post-rewrite`) + `.gitattributes` merge driver.
 
 use std::fs::{self, OpenOptions};
@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::analytics::run_all_analytics;
-use crate::cache::AtlasCache;
 use crate::cluster::run_clustering;
 use crate::dedup::deduplicate_graph;
-use crate::detect::resolve_root_repo;
+use crate::detect::{git_env_vars, plain_path_string, resolve_root_repo};
 use crate::graph::{build_graph, load_atlas_bin, load_graph_json, save_atlas_bin, save_graph_json};
-use crate::resolve::extract_repository;
+use crate::resolve::extract_repository_with_report;
 use crate::shrink::{create_dated_backup, guard_save_graph};
 use crate::types::{now_ms, AtlasGraph};
+use crate::velum::crypto::sha256_hex;
 use crate::velum::json::JsonValue;
 use crate::velum::os_tools::run_with_deadline;
 
@@ -25,14 +25,63 @@ pub const DEFAULT_ATLAS_DIR: &str = ".atlas";
 pub const ATLAS_DIR_ENV: &str = "ATLAS_DIR";
 /// Canonical binary CSR graph filename.
 pub const ATLAS_BIN_NAME: &str = "atlas.bin";
-/// Canonical reproducible JSON graph filename.
+/// Optional JSON graph filename (written only when `--json-graph` is requested).
 pub const ATLAS_JSON_NAME: &str = "graph.json";
+
+/// Normalizes `canonical_root` into a stable string key for hashing store directories.
+fn canonical_root_key(canonical_root: &Path) -> String {
+    let resolved =
+        fs::canonicalize(canonical_root).unwrap_or_else(|_| canonical_root.to_path_buf());
+    let plain = plain_path_string(&resolved).replace('\\', "/");
+    let trimmed = if plain.len() > 1 {
+        plain.trim_end_matches('/')
+    } else {
+        plain.as_str()
+    };
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
+/// Builds a filesystem-safe per-checkout subdirectory slug `<folder>-<16-hex-sha256>`.
+pub fn project_store_key(canonical_root: &Path) -> String {
+    let raw_name = canonical_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo");
+    let mut slug: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_start_matches('.');
+    slug = if trimmed.is_empty() {
+        "repo".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    };
+    let key = canonical_root_key(canonical_root);
+    let digest = sha256_hex(key.as_bytes());
+    format!("{slug}-{}", &digest[..16])
+}
 
 /// Resolves the Atlas store directory for `canonical_root`.
 ///
-/// Checks `ATLAS_DIR`: when set and non-empty, an absolute path is returned directly
-/// and a relative path is joined onto `canonical_root`. Falls back to
-/// `canonical_root.join(DEFAULT_ATLAS_DIR)` when unset or empty.
+/// Checks `ATLAS_DIR`:
+/// - When absolute (e.g. under a harness cache), returns `<ATLAS_DIR>/<folder>-<16-hex-sha256>/`
+///   so one `ATLAS_DIR` never serves another project's or worktree's graph.
+/// - When relative, joins onto `canonical_root`.
+/// - When unset or empty, returns `<canonical_root>/.atlas`.
 pub fn resolve_atlas_dir(canonical_root: &Path) -> PathBuf {
     resolve_atlas_dir_with_override(canonical_root, std::env::var_os(ATLAS_DIR_ENV).as_deref())
 }
@@ -56,13 +105,111 @@ fn resolve_atlas_dir_with_override(
         };
         if let Some(path) = resolved {
             return if path.is_absolute() {
-                path
+                path.join(project_store_key(canonical_root))
             } else {
                 canonical_root.join(path)
             };
         }
     }
     canonical_root.join(DEFAULT_ATLAS_DIR)
+}
+
+/// Formats an epoch millisecond timestamp as ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_iso8601_utc(ms: i64) -> String {
+    let secs = (ms.max(0) as u64) / 1000;
+    let days = (secs / 86_400) as i64;
+    let sod = (secs % 86_400) as u32;
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64 + era * 400) as i32;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Snapshot of how far behind `HEAD` a saved graph is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BehindHeadInfo {
+    /// Commits between `analysed_commit` and `HEAD`, or `None` if `analysed_commit` is no longer in git.
+    pub behind_commits: Option<i64>,
+    pub analysed_at: String,
+    pub analysed_commit: String,
+}
+
+/// Counts commits between `analysed_commit` and `HEAD` in `repo_root`.
+/// Returns `Some(0)` if `HEAD` matches `analysed_commit`, `Some(n)` if `HEAD` is `n` commits ahead,
+/// or `None` if `analysed_commit` is missing/unreachable in git or git fails.
+pub fn count_commits_behind(repo_root: &Path, analysed_commit: &str) -> Option<i64> {
+    let trimmed = analysed_commit.trim();
+    if trimmed.len() < 7 || trimmed.len() > 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if let Some(head) = read_head_sha(repo_root) {
+        if head.eq_ignore_ascii_case(trimmed) {
+            return Some(0);
+        }
+    }
+    let root_str = plain_path_string(repo_root);
+    let env_owned = git_env_vars();
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let range = format!("{trimmed}..HEAD");
+    let out = run_with_deadline(
+        "git",
+        &[
+            "-C",
+            &root_str,
+            "rev-list",
+            "--count",
+            "--end-of-options",
+            &range,
+        ],
+        None,
+        Duration::from_secs(5),
+        1024,
+        &env_refs,
+    )
+    .ok()?;
+    if out.exit_code != 0 || out.timed_out {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<i64>()
+        .ok()
+}
+
+/// Returns `Some(BehindHeadInfo)` when the repository's `HEAD` differs from `graph.head_sha`.
+/// Returns `None` when the graph is at `HEAD` or the repository has no git `HEAD`.
+pub fn check_behind_head(repo_root: &Path, graph: &AtlasGraph) -> Option<BehindHeadInfo> {
+    let analysed_commit = graph.head_sha.as_deref()?.trim();
+    if analysed_commit.is_empty() {
+        return None;
+    }
+    let current_head = read_head_sha(repo_root)?;
+    if current_head.eq_ignore_ascii_case(analysed_commit) {
+        return None;
+    }
+    let behind = count_commits_behind(repo_root, analysed_commit);
+    let analysed_at = format_iso8601_utc(graph.built_at_ms);
+    Some(BehindHeadInfo {
+        behind_commits: behind,
+        analysed_at,
+        analysed_commit: analysed_commit.to_string(),
+    })
 }
 /// Strictly the 4 deterministic Git hooks managed by Atlas (ZERO heuristic PreToolUse hooks).
 pub const MANAGED_HOOK_NAMES: &[&str] =
@@ -190,7 +337,7 @@ fn resolve_head_log_path(repo_root: &Path) -> Option<PathBuf> {
     }
 
     // Fallback: invoke `git rev-parse --git-path logs/HEAD` for exotic git layouts (GIT_DIR, etc.).
-    let repo_str = repo_root.to_string_lossy().into_owned();
+    let repo_str = plain_path_string(repo_root);
     if let Ok(out) = run_with_deadline(
         "git",
         &["-C", &repo_str, "rev-parse", "--git-path", "logs/HEAD"],
@@ -252,7 +399,7 @@ pub fn read_head_sha(repo_root: &Path) -> Option<String> {
         }
     }
 
-    let repo_str = repo_root.to_string_lossy().into_owned();
+    let repo_str = plain_path_string(repo_root);
     run_with_deadline(
         "git",
         &["-C", &repo_str, "rev-parse", "HEAD"],
@@ -321,6 +468,8 @@ pub struct BuildOptions {
     pub exclude_hubs: bool,
     pub force: bool,
     pub deterministic: bool,
+    /// When `true`, also writes `graph.json` alongside `atlas.bin` (off by default to save disk).
+    pub write_json_graph: bool,
 }
 
 impl Default for BuildOptions {
@@ -330,6 +479,7 @@ impl Default for BuildOptions {
             exclude_hubs: false,
             force: false,
             deterministic: false,
+            write_json_graph: false,
         }
     }
 }
@@ -340,6 +490,8 @@ pub struct BuildSummary {
     pub repo_name: String,
     pub repo_root: PathBuf,
     pub out_dir: PathBuf,
+    pub file_count: usize,
+    pub skipped_sensitive: usize,
     pub node_count: usize,
     pub edge_count: usize,
     pub community_count: usize,
@@ -347,6 +499,9 @@ pub struct BuildSummary {
     pub dedup_merges: usize,
     pub dedup_blocked: usize,
     pub backup_path: Option<PathBuf>,
+    pub store_bytes: u64,
+    pub analysed_at: String,
+    pub analysed_commit: Option<String>,
     pub duration_ms: u64,
     pub graph: AtlasGraph,
 }
@@ -363,6 +518,11 @@ impl BuildSummary {
                 "out_dir",
                 JsonValue::Str(self.out_dir.to_string_lossy().into_owned()),
             ),
+            ("file_count", JsonValue::Int(self.file_count as i64)),
+            (
+                "skipped_sensitive",
+                JsonValue::Int(self.skipped_sensitive as i64),
+            ),
             ("node_count", JsonValue::Int(self.node_count as i64)),
             ("edge_count", JsonValue::Int(self.edge_count as i64)),
             (
@@ -376,6 +536,15 @@ impl BuildSummary {
                 "backup_path",
                 match &self.backup_path {
                     Some(p) => JsonValue::Str(p.to_string_lossy().into_owned()),
+                    None => JsonValue::Null,
+                },
+            ),
+            ("store_bytes", JsonValue::Int(self.store_bytes as i64)),
+            ("analysed_at", JsonValue::Str(self.analysed_at.clone())),
+            (
+                "analysed_commit",
+                match &self.analysed_commit {
+                    Some(sha) => JsonValue::Str(sha.clone()),
                     None => JsonValue::Null,
                 },
             ),
@@ -395,18 +564,31 @@ pub fn load_existing_graph(atlas_dir: &Path) -> Result<AtlasGraph, String> {
         return load_graph_json(&json_path);
     }
     Err(format!(
-        "no graph artifact found in {} (run `atlas build` first)",
+        "no graph artifact found in {} (run `atlas build` or call `atlas_build` first)",
         atlas_dir.display()
     ))
 }
 
-/// Executes the full Atlas build pipeline (extract -> cache -> build -> dedup -> cluster ->
-/// analytics -> shrink guard + backup -> atomic save `atlas.bin` & `graph.json`).
+/// Executes the full Atlas build pipeline (extract -> build -> dedup -> cluster ->
+/// analytics -> shrink guard + pruned backup -> atomic save `atlas.bin` and optional `graph.json`).
 pub fn build_and_save_repo(
     repo_root: &Path,
     out_dir: &Path,
     opts: &BuildOptions,
 ) -> Result<BuildSummary, String> {
+    if repo_root.is_file() {
+        return Err(format!(
+            "'{}' is a file, not a directory: pass a repository or folder path to build",
+            repo_root.display()
+        ));
+    }
+    if !repo_root.exists() {
+        return Err(format!("path does not exist: {}", repo_root.display()));
+    }
+    if !repo_root.is_dir() {
+        return Err(format!("path is not a directory: {}", repo_root.display()));
+    }
+
     let start = Instant::now();
     let canonical_root = resolve_root_repo(repo_root);
     fs::create_dir_all(out_dir)
@@ -420,28 +602,10 @@ pub fn build_and_save_repo(
         .to_string();
 
     let prev_graph = load_existing_graph(out_dir).ok();
-    let (units, tool_ledger) = extract_repository(&canonical_root, opts.max_files)?;
-
-    // Persist extracted units into the checkout-portable cache for watch/incremental reuse.
-    if let Ok(mut cache) = AtlasCache::open(&out_dir.join("cache")) {
-        for unit in &units {
-            let abs = canonical_root.join(&unit.source_file);
-            let (mtime_ns, size) = fs::metadata(&abs)
-                .ok()
-                .map(|m| {
-                    let ns = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(0);
-                    (ns, m.len())
-                })
-                .unwrap_or((0, 0));
-            let _ = cache.put(&unit.source_file, mtime_ns, size, unit);
-        }
-        let _ = cache.flush();
-    }
+    let (units, tool_ledger, detection) =
+        extract_repository_with_report(&canonical_root, opts.max_files)?;
+    let file_count = detection.files.len();
+    let skipped_sensitive = detection.skipped_sensitive;
 
     let mut graph = build_graph(&repo_name, &units);
     graph.tool_ledger = tool_ledger;
@@ -467,45 +631,56 @@ pub fn build_and_save_repo(
     };
 
     let bin_path = out_dir.join(ATLAS_BIN_NAME);
-    let json_path = out_dir.join(ATLAS_JSON_NAME);
     save_atlas_bin(&graph, &bin_path)?;
-    save_graph_json(&graph, &json_path)?;
+    let mut store_bytes = fs::metadata(&bin_path).map(|m| m.len()).unwrap_or(0);
+    if opts.write_json_graph {
+        let json_path = out_dir.join(ATLAS_JSON_NAME);
+        save_graph_json(&graph, &json_path)?;
+        store_bytes += fs::metadata(&json_path).map(|m| m.len()).unwrap_or(0);
+    }
 
+    let analysed_at = format_iso8601_utc(graph.built_at_ms);
+    let analysed_commit = graph.head_sha.clone();
     let god_node_count = graph.nodes.iter().filter(|n| n.is_god_node).count();
     Ok(BuildSummary {
         repo_name,
         repo_root: canonical_root,
         out_dir: out_dir.to_path_buf(),
+        file_count,
+        skipped_sensitive,
         node_count: graph.node_count(),
         edge_count: graph.edge_count(),
         community_count: graph.communities.len(),
         god_node_count,
         dedup_merges: dedup_report.merges.len(),
-        dedup_blocked: dedup_report.blocked_by_guards.len(),
+        dedup_blocked: dedup_report.total_blocked(),
         backup_path,
+        store_bytes,
+        analysed_at,
+        analysed_commit,
         duration_ms: start.elapsed().as_millis() as u64,
         graph,
     })
 }
 
-/// Options for `atlas refresh --if-stale [--low-priority]`.
+/// Options for `atlas refresh [--if-stale]`.
 #[derive(Debug, Clone)]
 pub struct RefreshOptions {
     pub if_stale: bool,
-    pub low_priority: bool,
     pub force: bool,
     pub max_files: usize,
     pub exclude_hubs: bool,
+    pub write_json_graph: bool,
 }
 
 impl Default for RefreshOptions {
     fn default() -> Self {
         Self {
             if_stale: true,
-            low_priority: true,
             force: false,
             max_files: 10_000,
             exclude_hubs: false,
+            write_json_graph: false,
         }
     }
 }
@@ -636,17 +811,14 @@ pub fn refresh_if_stale(
         exclude_hubs: opts.exclude_hubs,
         force: opts.force,
         deterministic: false,
+        write_json_graph: opts.write_json_graph,
     };
     let summary = build_and_save_repo(&canonical_root, out_dir, &build_opts)?;
     let post_stale = check_staleness(&canonical_root, &bin_path);
 
     Ok(RefreshOutcome {
         skipped: false,
-        reason: if opts.low_priority {
-            "rebuilt (low-priority)".to_string()
-        } else {
-            "rebuilt".to_string()
-        },
+        reason: "rebuilt".to_string(),
         staleness: post_stale,
         node_count: summary.node_count,
         edge_count: summary.edge_count,
@@ -696,9 +868,9 @@ fn hook_snippet(hook_name: &str) -> String {
 if command -v atlas >/dev/null 2>&1; then\n\
   (\n\
     if command -v timeout >/dev/null 2>&1; then\n\
-      timeout 600 nice -n 19 atlas refresh --if-stale --low-priority >/dev/null 2>&1\n\
+      timeout 600 nice -n 19 atlas refresh --if-stale >/dev/null 2>&1\n\
     else\n\
-      nice -n 19 atlas refresh --if-stale --low-priority >/dev/null 2>&1 &\n\
+      nice -n 19 atlas refresh --if-stale >/dev/null 2>&1 &\n\
       ATLAS_PID=$!\n\
       (sleep 600 && kill \"$ATLAS_PID\" >/dev/null 2>&1) &\n\
       WATCHDOG_PID=$!\n\
@@ -797,7 +969,7 @@ pub fn install_hooks(repo_root: &Path) -> Result<HookStatusReport, String> {
         .map_err(|e| format!("write {}: {e}", attr_path.display()))?;
 
     // Best-effort register git merge driver locally.
-    let repo_str = canonical.to_string_lossy().into_owned();
+    let repo_str = plain_path_string(&canonical);
     let _ = run_with_deadline(
         "git",
         &[
@@ -819,7 +991,7 @@ pub fn install_hooks(repo_root: &Path) -> Result<HookStatusReport, String> {
             &repo_str,
             "config",
             "merge.atlas-rebuild.driver",
-            "atlas refresh --force --low-priority",
+            "atlas refresh --force",
         ],
         None,
         Duration::from_secs(3),
@@ -962,9 +1134,22 @@ mod tests {
             root.join("custom/store")
         );
         let abs = std::env::temp_dir().join("atlas-external-store");
+        let resolved_abs = resolve_atlas_dir_with_override(&root, Some(abs.as_os_str()));
+        assert_eq!(resolved_abs, abs.join(project_store_key(&root)));
+        // Two different projects under the same absolute ATLAS_DIR get distinct store directories.
+        let other = std::env::temp_dir().join("atlas-resolve-other");
+        assert_ne!(
+            resolved_abs,
+            resolve_atlas_dir_with_override(&other, Some(abs.as_os_str()))
+        );
+    }
+
+    #[test]
+    fn format_iso8601_utc_formats_epoch_correctly() {
+        assert_eq!(format_iso8601_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(
-            resolve_atlas_dir_with_override(&root, Some(abs.as_os_str())),
-            abs
+            format_iso8601_utc(1_734_432_000_000),
+            "2024-12-17T10:40:00Z"
         );
     }
 }
