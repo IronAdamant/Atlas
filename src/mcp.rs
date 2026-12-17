@@ -21,7 +21,9 @@ use crate::global::{default_global_graph_paths, global_query, load_global_graph}
 use crate::hooks::{
     check_staleness, load_existing_graph, resolve_atlas_dir, ATLAS_BIN_NAME, ATLAS_JSON_NAME,
 };
-use crate::impact::{cross_impact, diff_impact, diff_impact_for_files};
+use crate::impact::{
+    cross_impact, diff_impact, diff_impact_between, diff_impact_for_files, resolve_commit_range,
+};
 use crate::prs::{analyze_pr_conflicts, analyze_repo_prs, PrFiles};
 use crate::query::{explain_concept, query_subgraph, shortest_path};
 use crate::types::AtlasGraph;
@@ -954,7 +956,14 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                             let rep = diff_impact_for_files(&g, base_ref, head_ref, &files, None);
                             ToolResult::ok_fenced(rep.to_json().to_json_pretty())
                         } else {
-                            match diff_impact(&g, &root, base_ref, head_ref, None) {
+                            // Both names are checked and turned into commit ids before any
+                            // of them is handed to `git diff`: a bad one is the caller's
+                            // mistake and is answered as such.
+                            let range = match resolve_commit_range(&root, base_ref, head_ref) {
+                                Ok(range) => range,
+                                Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                            };
+                            match diff_impact_between(&g, &root, &range, None) {
                                 Ok(rep) => ToolResult::ok_fenced(rep.to_json().to_json_pretty()),
                                 Err(e) => ToolResult::err(ErrorClass::Internal, e),
                             }

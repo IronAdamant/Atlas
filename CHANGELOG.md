@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- **A tool marked read-only could empty any file the server may write.** `atlas_diff_impact`
+  (and `atlas diff-impact`) handed `base_ref` and `head_ref` to `git diff` unchecked, so a
+  "revision" such as `--output=<path>` was taken by git as an option and the named file was
+  truncated, also on a server started with `--readonly`. Both names are now checked before git
+  sees them: a name that is empty, starts with `-`, holds a control character or is longer than
+  256 bytes is refused; `git rev-parse --verify --end-of-options <name>^{commit}` must find one
+  commit; and only the commit ids it prints are handed to `git diff`, after `--end-of-options`,
+  with `--no-ext-diff --no-textconv`. A bad name is answered as `invalid_params` and says which
+  argument to correct. Needs git 2.30 or later (for `--end-of-options` in `rev-parse`).
+  Tests: `diff_impact_refuses_a_revision_that_is_a_git_option_and_writes_no_file`
+  (`tests/end_to_end.rs`, the review's own call against the real server) and
+  `local_git_diff_impact_works_on_unpushed_repo` (`src/impact.rs`).
+
 ## 0.1.1 (2026-12-15)
 
 ### Windows Adversarial Hardening Fixes

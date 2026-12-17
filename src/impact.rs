@@ -492,8 +492,169 @@ pub fn diff_impact_for_files(
     }
 }
 
-/// Run local `git diff --name-only <base>...<head>` (100% local, works on unpushed repos)
-/// and compute full subsystem, cross-modal, and God-Node growth audit.
+/// Longest revision name taken from a caller.
+const MAX_REV_NAME_BYTES: usize = 256;
+
+/// Two revisions a caller named, each already turned into the full id of a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRange {
+    /// The base revision as the caller wrote it (echoed in the report).
+    pub base_ref: String,
+    /// The head revision as the caller wrote it (echoed in the report).
+    pub head_ref: String,
+    /// Full hexadecimal id of the base commit.
+    pub base_commit: String,
+    /// Full hexadecimal id of the head commit.
+    pub head_commit: String,
+}
+
+/// Turns a revision name a caller gave (`what` says which argument) into the full id of a commit
+/// in `repo_root`, or says why it cannot.
+///
+/// The name can never act as a git option: a name that is empty, starts with `-`, holds a
+/// control character or is over-long is refused before git runs; git is then told that options
+/// have ended (`--end-of-options`) before it sees the name; and callers use only the id that
+/// `rev-parse --verify` printed, never the name itself.
+pub fn resolve_commit(repo_root: &Path, what: &str, name: &str) -> Result<String, String> {
+    if name.is_empty() {
+        return Err(format!(
+            "{what} is empty: pass a branch, a tag or a commit id"
+        ));
+    }
+    if name.starts_with('-') {
+        return Err(format!(
+            "{what} must be a branch, a tag or a commit id, not an option (it starts with '-')"
+        ));
+    }
+    if name.len() > MAX_REV_NAME_BYTES {
+        return Err(format!(
+            "{what} is longer than {MAX_REV_NAME_BYTES} bytes: pass a branch, a tag or a commit id"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!(
+            "{what} holds a control character: pass a branch, a tag or a commit id"
+        ));
+    }
+    let root_str = repo_root
+        .to_str()
+        .ok_or_else(|| "the project path is not valid UTF-8".to_string())?;
+    let peeled = format!("{name}^{{commit}}");
+    let out = run_with_deadline(
+        "git",
+        &[
+            "-C",
+            root_str,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &peeled,
+        ],
+        None,
+        Duration::from_secs(10),
+        4096,
+        &[],
+    )
+    .map_err(|e| format!("could not run git rev-parse: {e}"))?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let is_full_id = matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit());
+    if out.exit_code != 0 || out.timed_out || !is_full_id {
+        return Err(format!(
+            "{what} '{name}' names no commit in {root_str}: pass a branch, a tag or a commit id that exists there"
+        ));
+    }
+    Ok(id)
+}
+
+/// Checks both ends of a diff ([`resolve_commit`] on each) before anything is handed to `git diff`.
+pub fn resolve_commit_range(
+    repo_root: &Path,
+    base_ref: &str,
+    head_ref: &str,
+) -> Result<CommitRange, String> {
+    let base_commit = resolve_commit(repo_root, "base_ref", base_ref)?;
+    let head_commit = resolve_commit(repo_root, "head_ref", head_ref)?;
+    Ok(CommitRange {
+        base_ref: base_ref.to_string(),
+        head_ref: head_ref.to_string(),
+        base_commit,
+        head_commit,
+    })
+}
+
+fn git_changed_files(root_str: &str, revisions: &[&str]) -> Result<Vec<u8>, String> {
+    // No external diff program and no text conversion: this command only lists names, and it
+    // must not start a program a repository's own configuration names.
+    let mut args: Vec<&str> = vec![
+        "-C",
+        root_str,
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--name-only",
+        "-z",
+        "--end-of-options",
+    ];
+    args.extend_from_slice(revisions);
+    args.push("--");
+    let out = run_with_deadline(
+        "git",
+        &args,
+        None,
+        Duration::from_secs(15),
+        4 * 1024 * 1024,
+        &[],
+    )
+    .map_err(|e| format!("could not run git diff: {e}"))?;
+    if out.exit_code != 0 || out.timed_out {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout)
+}
+
+/// Lists the files that differ between two checked commits and computes the subsystem,
+/// cross-modal and God-Node growth audit for them. Local only: works on commits never pushed.
+pub fn diff_impact_between(
+    graph: &AtlasGraph,
+    repo_root: &Path,
+    range: &CommitRange,
+    prev_graph: Option<&AtlasGraph>,
+) -> Result<DiffImpactReport, String> {
+    let root_str = repo_root
+        .to_str()
+        .ok_or_else(|| "the project path is not valid UTF-8".to_string())?;
+    // Only the commit ids `rev-parse` printed reach `git diff`, never a caller's text.
+    let three_dot = format!("{}...{}", range.base_commit, range.head_commit);
+    let stdout_bytes = match git_changed_files(root_str, &[&three_dot]) {
+        Ok(bytes) => bytes,
+        // The two commits share no ancestor: compare them directly.
+        Err(_) => git_changed_files(root_str, &[&range.base_commit, &range.head_commit]).map_err(
+            |stderr| {
+                format!(
+                    "git diff failed for {}..{}: {stderr}",
+                    range.base_ref, range.head_ref
+                )
+            },
+        )?,
+    };
+
+    let changed_files: Vec<String> = stdout_bytes
+        .split(|&b| b == 0)
+        .map(|raw| String::from_utf8_lossy(raw).trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    Ok(diff_impact_for_files(
+        graph,
+        &range.base_ref,
+        &range.head_ref,
+        &changed_files,
+        prev_graph,
+    ))
+}
+
+/// Checks `base_ref` and `head_ref` ([`resolve_commit_range`]), then runs [`diff_impact_between`].
 pub fn diff_impact(
     graph: &AtlasGraph,
     repo_root: &Path,
@@ -501,59 +662,8 @@ pub fn diff_impact(
     head_ref: &str,
     prev_graph: Option<&AtlasGraph>,
 ) -> Result<DiffImpactReport, String> {
-    let root_str = repo_root
-        .to_str()
-        .ok_or_else(|| "repo_root path is not valid UTF-8".to_string())?;
-    let range = format!("{base_ref}...{head_ref}");
-
-    let out = run_with_deadline(
-        "git",
-        &["-C", root_str, "diff", "--name-only", &range],
-        None,
-        Duration::from_secs(15),
-        4 * 1024 * 1024,
-        &[],
-    )
-    .map_err(|e| format!("failed to run git diff: {e}"))?;
-
-    let stdout_bytes = if out.exit_code == 0 && !out.timed_out {
-        out.stdout
-    } else {
-        // Fallback to two-ref diff (works when refs don't share a merge-base or comparing against working tree).
-        let fallback = run_with_deadline(
-            "git",
-            &["-C", root_str, "diff", "--name-only", base_ref, head_ref],
-            None,
-            Duration::from_secs(15),
-            4 * 1024 * 1024,
-            &[],
-        )
-        .map_err(|e| format!("failed to run fallback git diff: {e}"))?;
-        if fallback.exit_code != 0 || fallback.timed_out {
-            let stderr = String::from_utf8_lossy(&fallback.stderr);
-            return Err(format!(
-                "git diff failed for {base_ref}..{head_ref}: {}",
-                stderr.trim()
-            ));
-        }
-        fallback.stdout
-    };
-
-    let text = String::from_utf8_lossy(&stdout_bytes);
-    let changed_files: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(ToString::to_string)
-        .collect();
-
-    Ok(diff_impact_for_files(
-        graph,
-        base_ref,
-        head_ref,
-        &changed_files,
-        prev_graph,
-    ))
+    let range = resolve_commit_range(repo_root, base_ref, head_ref)?;
+    diff_impact_between(graph, repo_root, &range, prev_graph)
 }
 
 #[cfg(test)]
@@ -814,6 +924,35 @@ mod tests {
             report.affected_nodes,
             vec!["src/auth.rs::verify".to_string()]
         );
+
+        // A revision is checked before git sees it: an option, an empty name, a control
+        // character and a name of no commit are each refused, and a refused option writes
+        // nothing.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+        let as_option = format!("--output={}", victim.display());
+        for (base, head, expect) in [
+            (as_option.as_str(), "HEAD", "base_ref must be a branch"),
+            ("HEAD", as_option.as_str(), "head_ref must be a branch"),
+            ("-O/dev/null", "HEAD", "base_ref must be a branch"),
+            ("", "HEAD", "base_ref is empty"),
+            ("HEAD", "", "head_ref is empty"),
+            ("HEAD\n--output=x", "HEAD", "control character"),
+            ("no-such-branch", "HEAD", "names no commit"),
+            ("HEAD~1..HEAD", "HEAD", "names no commit"),
+            ("HEAD:src/auth.rs", "HEAD", "names no commit"),
+        ] {
+            let err = diff_impact(&g, &dir, base, head, None)
+                .expect_err("a bad revision must be refused");
+            assert!(err.contains(expect), "{base:?}/{head:?}: {err}");
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+
+        let head_id = resolve_commit(&dir, "head_ref", "HEAD").expect("HEAD resolves");
+        assert_eq!(head_id.len(), 40);
+        assert!(head_id.bytes().all(|b| b.is_ascii_hexdigit()));
+        // A full id is taken as it is.
+        assert_eq!(resolve_commit(&dir, "head_ref", &head_id).unwrap(), head_id);
 
         let _ = fs::remove_dir_all(&dir);
     }
