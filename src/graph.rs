@@ -67,15 +67,32 @@ fn node_priority_rank(kind: &NodeKind) -> u8 {
     }
 }
 
-fn cmp_raw_node_priority(a: &(String, RawNode), b: &(String, RawNode)) -> std::cmp::Ordering {
-    b.1.confidence
-        .cmp(&a.1.confidence)
-        .then_with(|| node_priority_rank(&b.1.kind).cmp(&node_priority_rank(&a.1.kind)))
-        .then_with(|| (!b.1.source_file.is_empty()).cmp(&(!a.1.source_file.is_empty())))
-        .then_with(|| a.1.source_file.cmp(&b.1.source_file))
-        .then_with(|| a.1.source_line.cmp(&b.1.source_line))
-        .then_with(|| a.1.label.cmp(&b.1.label))
-        .then_with(|| a.1.language.cmp(&b.1.language))
+fn definition_priority_rank(tier: &str, is_defined: bool, raw: &RawNode) -> u8 {
+    let is_ref = raw.metadata.get("site_role").map(String::as_str) == Some("reference");
+    if tier == "stub" {
+        0
+    } else if is_ref {
+        1
+    } else if is_defined {
+        3
+    } else {
+        2
+    }
+}
+
+fn cmp_raw_node_priority(
+    a: &(String, bool, RawNode),
+    b: &(String, bool, RawNode),
+) -> std::cmp::Ordering {
+    definition_priority_rank(&b.0, b.1, &b.2)
+        .cmp(&definition_priority_rank(&a.0, a.1, &a.2))
+        .then_with(|| b.2.confidence.cmp(&a.2.confidence))
+        .then_with(|| node_priority_rank(&b.2.kind).cmp(&node_priority_rank(&a.2.kind)))
+        .then_with(|| (!b.2.source_file.is_empty()).cmp(&(!a.2.source_file.is_empty())))
+        .then_with(|| a.2.source_file.cmp(&b.2.source_file))
+        .then_with(|| a.2.source_line.cmp(&b.2.source_line))
+        .then_with(|| a.2.label.cmp(&b.2.label))
+        .then_with(|| a.2.language.cmp(&b.2.language))
         .then_with(|| a.0.cmp(&b.0))
 }
 
@@ -110,20 +127,27 @@ fn edge_site_string(edge: &RawEdge) -> String {
 /// - `built_at_ms` is initialized to `0` so identical inputs yield 100% bit-identical outputs;
 ///   callers saving live builds may stamp `graph.built_at_ms = crate::types::now_ms()`.
 pub fn build_graph(repo_name: &str, units: &[ExtractedUnit]) -> AtlasGraph {
-    let mut grouped_nodes: BTreeMap<String, Vec<(String, RawNode)>> = BTreeMap::new();
+    let mut grouped_nodes: BTreeMap<String, Vec<(String, bool, RawNode)>> = BTreeMap::new();
     let mut grouped_edges: BTreeMap<(String, String, String), Vec<RawEdge>> = BTreeMap::new();
     let mut grouped_hyperedges: BTreeMap<String, Vec<RawHyperedge>> = BTreeMap::new();
     let mut unresolved_set: BTreeSet<(String, String, String)> = BTreeSet::new();
 
     for unit in units {
+        let defined_in_unit: BTreeSet<&str> = unit
+            .edges
+            .iter()
+            .filter(|e| e.relation == "defines")
+            .map(|e| e.tgt_canonical.as_str())
+            .collect();
         for raw in &unit.nodes {
             if raw.canonical_id.is_empty() {
                 continue;
             }
+            let is_defined = defined_in_unit.contains(raw.canonical_id.as_str());
             grouped_nodes
                 .entry(raw.canonical_id.clone())
                 .or_default()
-                .push((unit.tier.clone(), raw.clone()));
+                .push((unit.tier.clone(), is_defined, raw.clone()));
         }
         for edge in &unit.edges {
             if edge.src_canonical.is_empty() || edge.tgt_canonical.is_empty() {
@@ -193,6 +217,7 @@ pub fn build_graph(repo_name: &str, units: &[ExtractedUnit]) -> AtlasGraph {
     for (canon, conf) in missing_stubs {
         grouped_nodes.entry(canon.clone()).or_default().push((
             "stub".to_string(),
+            false,
             RawNode {
                 canonical_id: canon.clone(),
                 label: short_label_from_canonical(&canon),
@@ -214,7 +239,7 @@ pub fn build_graph(repo_name: &str, units: &[ExtractedUnit]) -> AtlasGraph {
     let mut nodes: Vec<AtlasNode> = Vec::with_capacity(grouped_nodes.len());
     for (canonical_id, mut candidates) in grouped_nodes {
         candidates.sort_by(cmp_raw_node_priority);
-        let (winner_tier, winner) = candidates[0].clone();
+        let (winner_tier, _winner_defined, winner) = candidates[0].clone();
         let mut merged_meta = winner.metadata.clone();
         let mut rationale = winner.rationale.clone();
         let mut label = winner.label.clone();
@@ -222,8 +247,11 @@ pub fn build_graph(repo_name: &str, units: &[ExtractedUnit]) -> AtlasGraph {
         let mut source_file = winner.source_file.clone();
         let mut source_line = winner.source_line;
 
-        for (_, other) in candidates.iter().skip(1) {
+        for (_, _, other) in candidates.iter().skip(1) {
             for (k, v) in &other.metadata {
+                if k == "site_role" {
+                    continue;
+                }
                 merged_meta.entry(k.clone()).or_insert_with(|| v.clone());
             }
             if rationale.is_none() && other.rationale.is_some() {
@@ -1682,5 +1710,68 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn definitions_are_placed_at_definition_site_not_cobol_use_site() {
+        use crate::extract_cobol::extract_cobol;
+        use crate::extract_code::Extractor;
+        use crate::extract_structured::StructuredExtractor;
+
+        // `cobol/PAY.cbl` sorts alphabetically BEFORE `db/schema.sql` and `cobol/SUBPROG.cbl`,
+        // yet `sql::table::users` MUST be attributed to `db/schema.sql` and `SUBPROG` to `cobol/SUBPROG.cbl`.
+        let cobol_caller = extract_cobol(
+            "cobol/PAY.cbl",
+            ">>SOURCE FORMAT FREE\nIDENTIFICATION DIVISION.\nPROGRAM-ID. PAY.\nPROCEDURE DIVISION.\nMAIN-PARA.\n    EXEC SQL SELECT ID FROM USERS END-EXEC.\n    CALL 'SUBPROG'.\n",
+        );
+        let cobol_callee = extract_cobol(
+            "cobol/SUBPROG.cbl",
+            ">>SOURCE FORMAT FREE\nIDENTIFICATION DIVISION.\nPROGRAM-ID. SUBPROG.\nPROCEDURE DIVISION.\nRUN-PARA.\n    EXIT.\n",
+        );
+        let sql_schema = StructuredExtractor.extract(
+            "db/schema.sql",
+            "sql",
+            "CREATE TABLE users (id BIGINT PRIMARY KEY);\n",
+        );
+
+        let g = build_graph("def-site", &[cobol_caller, cobol_callee, sql_schema]);
+        let users_idx = g.id_to_idx["sql::table::users"] as usize;
+        assert_eq!(
+            g.nodes[users_idx].source_file, "db/schema.sql",
+            "sql::table::users must be placed at its SQL definition, not cobol/PAY.cbl"
+        );
+        let subprog_idx = g.id_to_idx["cobol::prog::SUBPROG"] as usize;
+        assert_eq!(
+            g.nodes[subprog_idx].source_file, "cobol/SUBPROG.cbl",
+            "SUBPROG must be placed at cobol/SUBPROG.cbl, not caller cobol/PAY.cbl"
+        );
+    }
+
+    #[test]
+    fn old_ast_tier_graphs_still_roundtrip_on_input() {
+        let legacy_unit = ExtractedUnit {
+            source_file: "src/legacy.rs".to_string(),
+            content_sha256: "legacy".to_string(),
+            language: "rust".to_string(),
+            tier: "ast".to_string(),
+            nodes: vec![mk_node("rust::src/legacy.rs::f", "f", "src/legacy.rs", 5)],
+            edges: Vec::new(),
+            hyperedges: Vec::new(),
+            unresolved_calls: Vec::new(),
+        };
+        assert_eq!(legacy_unit.tier, "ast");
+        let g = build_graph("legacy-tier", &[legacy_unit]);
+        let bin = encode_atlas_bin(&g);
+        let back = decode_atlas_bin(&bin).expect("decode legacy ast tier bin");
+        assert_eq!(
+            back.nodes[0].metadata.get("tier").map(String::as_str),
+            Some("ast")
+        );
+        let json = to_canonical_json(&g);
+        let back_json = from_canonical_json(&json).expect("decode legacy ast tier json");
+        assert_eq!(
+            back_json.nodes[0].metadata.get("tier").map(String::as_str),
+            Some("ast")
+        );
     }
 }

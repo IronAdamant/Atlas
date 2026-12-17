@@ -285,7 +285,7 @@ fn build_multimodal_unit(
         source_file: norm_path,
         content_sha256: sha,
         language: language.to_string(),
-        tier: "ast".to_string(),
+        tier: "line_heuristics".to_string(),
         nodes,
         edges,
         hyperedges: Vec::new(),

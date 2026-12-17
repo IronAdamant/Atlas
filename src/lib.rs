@@ -16,7 +16,7 @@ pub mod impact;
 pub mod query;
 pub mod shrink;
 
-// Track 3B: Corpus Detection, SCIP, Mem-Harness Layer-0, Polyglot/COBOL/Structured/Multimodal Extraction, Resolution, Semantic Pass
+// Track 3B: Corpus Detection, SCIP, Mem-Harness Layer-0, Polyglot/COBOL/Structured/Multimodal Extraction, Resolution
 pub mod detect;
 pub mod extract_cobol;
 pub mod extract_code;
@@ -25,7 +25,6 @@ pub mod extract_structured;
 pub mod mem_harness;
 pub mod resolve;
 pub mod scip;
-pub mod semantic;
 
 // Track 3C: Exports, HEAD-Move Refresh & Hooks, Opt-In Watch, PR Triage, MCP Server, CLI
 pub mod cli;

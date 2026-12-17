@@ -221,9 +221,29 @@ pub fn identify_god_nodes(graph: &mut AtlasGraph, top_k: usize) -> Vec<u32> {
 
     let min_degree = if n <= 3 { 1 } else { 2 };
     let has_non_external = graph.nodes.iter().any(|nd| nd.kind != NodeKind::External);
+    let has_non_doc = graph.nodes.iter().any(|nd| {
+        !matches!(
+            nd.kind,
+            NodeKind::Heading | NodeKind::Document | NodeKind::Rationale | NodeKind::Adr
+        )
+    });
 
     let mut candidates: Vec<(u32, f64, usize)> = Vec::new();
     for i in 0..n {
+        let kind = &graph.nodes[i].kind;
+        // A document's heading is never a god node; when code/structural nodes exist,
+        // documents and rationale notes are also excluded from architectural god nodes.
+        if *kind == NodeKind::Heading {
+            continue;
+        }
+        if has_non_doc
+            && matches!(
+                kind,
+                NodeKind::Document | NodeKind::Rationale | NodeKind::Adr
+            )
+        {
+            continue;
+        }
         let deg = degrees[i];
         if deg < min_degree {
             continue;
@@ -580,6 +600,17 @@ pub fn generate_questions(graph: &AtlasGraph, limit: usize) -> Vec<SuggestedQues
         })
         .collect();
     bridge_edges.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let format_comm = |cid_opt: Option<u32>| -> String {
+        match cid_opt {
+            Some(cid) => graph
+                .communities
+                .iter()
+                .find(|c| c.id == cid)
+                .map(|c| format!("{} (#{cid})", c.label))
+                .unwrap_or_else(|| format!("#{cid}")),
+            None => "unassigned".to_string(),
+        }
+    };
     for (_, eid) in bridge_edges.into_iter().take(limit) {
         let e = &graph.edges[eid as usize];
         let s = &graph.nodes[e.src as usize];
@@ -587,8 +618,12 @@ pub fn generate_questions(graph: &AtlasGraph, limit: usize) -> Vec<SuggestedQues
         bridge_q.push_back(SuggestedQuestion {
             family: "cross_community_bridge".to_string(),
             question: format!(
-                "Why does `{}` (community {:?}) depend on `{}` (community {:?}) via `{}`?",
-                s.label, s.community, t.label, t.community, e.relation
+                "Why does `{}` (community {}) depend on `{}` (community {}) via `{}`?",
+                s.label,
+                format_comm(s.community),
+                t.label,
+                format_comm(t.community),
+                e.relation
             ),
             anchor_nodes: vec![s.canonical_id.clone(), t.canonical_id.clone()],
         });
@@ -925,6 +960,13 @@ mod tests {
         assert_eq!(questions.len(), 5);
         let families: BTreeSet<&str> = questions.iter().map(|q| q.family.as_str()).collect();
         assert_eq!(families.len(), 5);
+        for q in &questions {
+            assert!(
+                !q.question.contains("Some("),
+                "question must never print Rust Option debug `Some(...)`: {}",
+                q.question
+            );
+        }
     }
 
     #[test]
@@ -965,5 +1007,76 @@ mod tests {
         assert_eq!(c1.len(), 1020);
         assert_eq!(c1, c2);
         assert!(c1[510] > c1[0]);
+    }
+
+    #[test]
+    fn document_heading_is_never_a_god_node() {
+        let mut nodes = vec![
+            mk_node(
+                "doc::AGENTS.md::overview",
+                "Overview",
+                NodeKind::Heading,
+                "markdown",
+                "AGENTS.md",
+            ),
+            mk_node(
+                "rust::src/core.rs::Engine",
+                "Engine",
+                NodeKind::Struct,
+                "rust",
+                "src/core.rs",
+            ),
+        ];
+        let mut edges = Vec::new();
+        for i in 0..8 {
+            let id = format!("rust::src/f{i}.rs::fn_{i}");
+            nodes.push(mk_node(
+                &id,
+                &format!("fn_{i}"),
+                NodeKind::Function,
+                "rust",
+                &format!("src/f{i}.rs"),
+            ));
+            // Give the markdown heading far higher degree than Engine
+            edges.push(mk_edge(
+                "doc::AGENTS.md::overview",
+                &id,
+                "references",
+                Confidence::Inferred,
+            ));
+            if i < 3 {
+                edges.push(mk_edge(
+                    "rust::src/core.rs::Engine",
+                    &id,
+                    "calls",
+                    Confidence::Extracted,
+                ));
+            }
+        }
+        let mut g = build_graph(
+            "heading-guard",
+            &[ExtractedUnit {
+                source_file: "AGENTS.md".to_string(),
+                content_sha256: "h".to_string(),
+                language: "markdown".to_string(),
+                tier: "line_heuristics".to_string(),
+                nodes,
+                edges,
+                hyperedges: Vec::new(),
+                unresolved_calls: Vec::new(),
+            }],
+        );
+        compute_brandes_centrality(&mut g);
+        let gods = identify_god_nodes(&mut g, 5);
+        assert!(!gods.is_empty());
+        for gid in gods {
+            assert_ne!(
+                g.nodes[gid as usize].kind,
+                NodeKind::Heading,
+                "a document heading must never be selected as a god node"
+            );
+        }
+        let heading_idx = g.id_to_idx["doc::AGENTS.md::overview"] as usize;
+        assert!(!g.nodes[heading_idx].is_god_node);
     }
 }

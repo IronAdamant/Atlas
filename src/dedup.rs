@@ -326,6 +326,21 @@ const ANTONYM_PAIRS: &[(&str, &str)] = &[
     ("first", "last"),
     ("head", "tail"),
     ("parent", "child"),
+    ("install", "uninstall"),
+    ("normalize", "denormalize"),
+    ("norm", "denorm"),
+    ("load", "unload"),
+    ("wrap", "unwrap"),
+    ("escape", "unescape"),
+    ("quote", "unquote"),
+    ("link", "unlink"),
+    ("do", "undo"),
+    ("set", "unset"),
+    ("check", "uncheck"),
+    ("fold", "unfold"),
+    ("box", "unbox"),
+    ("zip", "unzip"),
+    ("signed", "unsigned"),
 ];
 
 fn normalize_lang(lang: &str) -> String {
@@ -527,6 +542,109 @@ pub fn check_merge_guards(
                 ),
             ));
         }
+    }
+
+    // Guard 7: Distinct owner / container guard (e.g. `Sha256::compress` vs `Sha1::compress`,
+    // `RefreshOutcome::to_json` vs `BuildSummary::to_json`, `Trait::m` vs `Struct::m`).
+    let owner_a = na
+        .metadata
+        .get("owner")
+        .or_else(|| na.metadata.get("impl_for"))
+        .map(String::as_str);
+    let owner_b = nb
+        .metadata
+        .get("owner")
+        .or_else(|| nb.metadata.get("impl_for"))
+        .map(String::as_str);
+    if owner_a != owner_b && !has_explicit_bridge(graph, a, b) {
+        return Err((
+            "distinct_owner",
+            format!(
+                "refusing merge across distinct owners ({:?} vs {:?})",
+                owner_a.unwrap_or("<free>"),
+                owner_b.unwrap_or("<free>")
+            ),
+        ));
+    }
+
+    let both_callable = matches!(na.kind, NodeKind::Function | NodeKind::Method)
+        && matches!(nb.kind, NodeKind::Function | NodeKind::Method);
+
+    // Guard 8: Functions/methods with different normalized names are never merged
+    // (e.g. `install_hooks` vs `uninstall_hooks`, `is_left_boundary_no_dash` vs `is_left_boundary_no_dot`).
+    if both_callable && norm_a != norm_b && !has_explicit_bridge(graph, a, b) {
+        return Err((
+            "distinct_function_name",
+            format!(
+                "refusing merge of functions with distinct names ('{}' vs '{}')",
+                na.label, nb.label
+            ),
+        ));
+    }
+
+    // Guard 9: Distinct function bodies (when body hashes are recorded and differ).
+    if let (Some(ha), Some(hb)) = (na.metadata.get("body_hash"), nb.metadata.get("body_hash")) {
+        if ha != hb {
+            return Err((
+                "distinct_function_body",
+                format!(
+                    "refusing merge of functions with distinct bodies ('{}' vs '{}')",
+                    na.label, nb.label
+                ),
+            ));
+        }
+    }
+
+    // Guard 10: Distinct concrete definitions in the same file (different definition lines).
+    let both_code_defs = matches!(
+        na.kind,
+        NodeKind::Function
+            | NodeKind::Method
+            | NodeKind::Struct
+            | NodeKind::Class
+            | NodeKind::Trait
+            | NodeKind::Interface
+    ) && matches!(
+        nb.kind,
+        NodeKind::Function
+            | NodeKind::Method
+            | NodeKind::Struct
+            | NodeKind::Class
+            | NodeKind::Trait
+            | NodeKind::Interface
+    );
+    if both_code_defs
+        && !na.source_file.is_empty()
+        && na.source_file == nb.source_file
+        && na.source_line > 0
+        && nb.source_line > 0
+        && na.source_line != nb.source_line
+        && !has_explicit_bridge(graph, a, b)
+    {
+        return Err((
+            "distinct_definition_site",
+            format!(
+                "refusing merge of distinct definitions in '{}' (line {} vs line {})",
+                na.source_file, na.source_line, nb.source_line
+            ),
+        ));
+    }
+
+    // Guard 11: Functions/methods in distinct files are never merged without an explicit bridge
+    // even when they happen to share a common helper neighbor (e.g. `to_json` across structs).
+    if both_callable
+        && !na.source_file.is_empty()
+        && !nb.source_file.is_empty()
+        && na.source_file != nb.source_file
+        && !has_explicit_bridge(graph, a, b)
+    {
+        return Err((
+            "distinct_file_function",
+            format!(
+                "refusing cross-file function merge ('{}' in '{}' vs '{}' in '{}')",
+                na.label, na.source_file, nb.label, nb.source_file
+            ),
+        ));
     }
 
     Ok(())
@@ -1830,5 +1948,121 @@ mod tests {
                 .unwrap_or(0)
                 >= expected_pairs - 1
         );
+    }
+
+    #[test]
+    fn dedup_never_merges_distinct_functions_owners_lines_or_bodies() {
+        let mut f_install = mk_node(
+            "rust::src/hooks.rs::install_hooks",
+            "install_hooks",
+            NodeKind::Function,
+            "rust",
+            "src/hooks.rs",
+        );
+        f_install.source_line = 100;
+        let mut f_uninstall = mk_node(
+            "rust::src/hooks.rs::uninstall_hooks",
+            "uninstall_hooks",
+            NodeKind::Function,
+            "rust",
+            "src/hooks.rs",
+        );
+        f_uninstall.source_line = 180;
+
+        let mut f_dash = mk_node(
+            "rust::src/privacy.rs::is_left_boundary_no_dash",
+            "is_left_boundary_no_dash",
+            NodeKind::Function,
+            "rust",
+            "src/privacy.rs",
+        );
+        f_dash.source_line = 940;
+        let mut f_dot = mk_node(
+            "rust::src/privacy.rs::is_left_boundary_no_dot",
+            "is_left_boundary_no_dot",
+            NodeKind::Function,
+            "rust",
+            "src/privacy.rs",
+        );
+        f_dot.source_line = 950;
+
+        let mut sha256_comp = mk_node(
+            "rust::src/crypto.rs::Sha256::compress",
+            "compress",
+            NodeKind::Method,
+            "rust",
+            "src/crypto.rs",
+        );
+        sha256_comp
+            .metadata
+            .insert("owner".to_string(), "Sha256".to_string());
+        sha256_comp.source_line = 40;
+        let mut sha1_comp = mk_node(
+            "rust::src/crypto.rs::Sha1::compress",
+            "compress",
+            NodeKind::Method,
+            "rust",
+            "src/crypto.rs",
+        );
+        sha1_comp
+            .metadata
+            .insert("owner".to_string(), "Sha1".to_string());
+        sha1_comp.source_line = 140;
+
+        let mut body_a = mk_node(
+            "rust::src/dup.rs::compute_rate_a",
+            "compute_rate",
+            NodeKind::Function,
+            "rust",
+            "src/dup.rs",
+        );
+        body_a
+            .metadata
+            .insert("body_hash".to_string(), "aaa".to_string());
+        let mut body_b = mk_node(
+            "rust::src/dup.rs::compute_rate_b",
+            "compute_rate",
+            NodeKind::Function,
+            "rust",
+            "src/dup.rs",
+        );
+        body_b
+            .metadata
+            .insert("body_hash".to_string(), "bbb".to_string());
+
+        let mut g = build_from_nodes_edges(
+            vec![
+                f_install,
+                f_uninstall,
+                f_dash,
+                f_dot,
+                sha256_comp,
+                sha1_comp,
+                body_a,
+                body_b,
+            ],
+            Vec::new(),
+        );
+        let rep = deduplicate_graph(&mut g);
+        assert_eq!(rep.merged_count, 0, "no distinct functions should merge");
+        assert_eq!(rep.nodes_after, 8);
+        assert!(g
+            .id_to_idx
+            .contains_key("rust::src/hooks.rs::install_hooks"));
+        assert!(g
+            .id_to_idx
+            .contains_key("rust::src/hooks.rs::uninstall_hooks"));
+        assert!(g
+            .id_to_idx
+            .contains_key("rust::src/privacy.rs::is_left_boundary_no_dash"));
+        assert!(g
+            .id_to_idx
+            .contains_key("rust::src/privacy.rs::is_left_boundary_no_dot"));
+        assert!(g
+            .id_to_idx
+            .contains_key("rust::src/crypto.rs::Sha256::compress"));
+        assert!(g
+            .id_to_idx
+            .contains_key("rust::src/crypto.rs::Sha1::compress"));
     }
 }

@@ -8,7 +8,7 @@
 //! - 64-bit XOR topology hashing + greedy 1-to-1 cross-build community ID stability via max Jaccard overlap
 //! - `.sig` strict-majority human-readable community label derivation & persistence
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -795,11 +795,308 @@ fn title_case(s: &str) -> String {
     }
 }
 
-/// Derive a human-readable strict-majority community label from member file paths and labels.
-fn derive_community_label(graph: &AtlasGraph, members: &[u32], comm_id: u32) -> String {
-    let mut token_member_votes: BTreeMap<String, usize> = BTreeMap::new();
-    let total = members.len().max(1);
+/// Ceiling on readable community count scaled to graph size `n`.
+pub fn max_readable_communities(n: usize) -> usize {
+    if n <= 12 {
+        return n.max(1);
+    }
+    ((n as f64).sqrt().ceil() as usize).clamp(8, 64)
+}
 
+fn min_community_size(n: usize) -> usize {
+    if n <= 12 {
+        2
+    } else {
+        (((n as f64).sqrt() * 0.25).round() as usize).clamp(3, 25)
+    }
+}
+
+fn comm_uf_find(parent: &mut HashMap<usize, usize>, mut x: usize) -> usize {
+    let mut root = x;
+    while let Some(&p) = parent.get(&root) {
+        if p == root {
+            break;
+        }
+        root = p;
+    }
+    while let Some(&p) = parent.get(&x) {
+        if p == root {
+            break;
+        }
+        parent.insert(x, root);
+        x = p;
+    }
+    root
+}
+
+/// Folds singletons and tiny communities into their strongest neighbor (or a single named
+/// remainder community when disconnected), and enforces a readable ceiling scaled to `n`.
+/// Returns `Some(canonical_remainder_comm_idx)` if a remainder community was created.
+fn fold_tiny_and_enforce_ceiling(
+    full_adj: &[Vec<(usize, f64)>],
+    comm: &mut [usize],
+    n: usize,
+) -> Option<usize> {
+    if n <= 2 {
+        return None;
+    }
+    let min_sz = min_community_size(n);
+    let ceiling = max_readable_communities(n);
+
+    // Phase A: Fold connected tiny communities (< min_sz) into their strongest connected neighbor.
+    for _ in 0..3 {
+        let mut sizes: HashMap<usize, usize> = HashMap::new();
+        for &c in comm.iter() {
+            *sizes.entry(c).or_insert(0) += 1;
+        }
+        let tiny: Vec<usize> = sizes
+            .iter()
+            .filter(|&(_, &sz)| sz < min_sz)
+            .map(|(&c, _)| c)
+            .collect();
+        if tiny.is_empty() {
+            break;
+        }
+        let mut nbr_weights: HashMap<usize, HashMap<usize, f64>> = HashMap::new();
+        for (u, edges) in full_adj.iter().enumerate() {
+            let cu = comm[u];
+            if *sizes.get(&cu).unwrap_or(&0) >= min_sz {
+                continue;
+            }
+            let entry = nbr_weights.entry(cu).or_default();
+            for &(v, w) in edges {
+                let cv = comm[v];
+                if cv != cu {
+                    *entry.entry(cv).or_insert(0.0) += w;
+                }
+            }
+        }
+        let mut tiny_sorted: Vec<(usize, usize)> =
+            tiny.into_iter().map(|c| (sizes[&c], c)).collect();
+        tiny_sorted.sort_unstable();
+
+        let mut parent: HashMap<usize, usize> = HashMap::new();
+        let mut merged_any = false;
+        for (_, c) in tiny_sorted {
+            let rc = comm_uf_find(&mut parent, c);
+            if *sizes.get(&rc).unwrap_or(&0) >= min_sz {
+                continue;
+            }
+            let Some(nbrs) = nbr_weights.get(&c) else {
+                continue;
+            };
+            let mut best: Option<(usize, f64, usize)> = None;
+            for (&nc, &w) in nbrs {
+                let rnc = comm_uf_find(&mut parent, nc);
+                if rnc == rc {
+                    continue;
+                }
+                let nsz = *sizes.get(&rnc).unwrap_or(&0);
+                let better = match best {
+                    None => true,
+                    Some((prev_id, prev_w, prev_sz)) => {
+                        w > prev_w + 1e-12
+                            || ((w - prev_w).abs() <= 1e-12
+                                && (nsz > prev_sz || (nsz == prev_sz && rnc < prev_id)))
+                    }
+                };
+                if better {
+                    best = Some((rnc, w, nsz));
+                }
+            }
+            if let Some((target, _, _)) = best {
+                parent.insert(rc, target);
+                let moved = sizes.remove(&rc).unwrap_or(0);
+                *sizes.entry(target).or_insert(0) += moved;
+                merged_any = true;
+            }
+        }
+        if !merged_any {
+            break;
+        }
+        for c in comm.iter_mut() {
+            *c = comm_uf_find(&mut parent, *c);
+        }
+    }
+
+    // Phase B: Fold remaining disconnected singletons / tiny groups (< min_sz) into one named remainder.
+    let mut sizes: BTreeMap<usize, usize> = BTreeMap::new();
+    for &c in comm.iter() {
+        *sizes.entry(c).or_insert(0) += 1;
+    }
+    let remaining_tiny: Vec<usize> = sizes
+        .iter()
+        .filter(|&(_, &sz)| sz < min_sz)
+        .map(|(&c, _)| c)
+        .collect();
+    let mut remainder_cid: Option<usize> = None;
+    if remaining_tiny.len() >= 2 || (remaining_tiny.len() == 1 && sizes.len() > ceiling) {
+        let target_rem = remaining_tiny[0];
+        let tiny_set: HashSet<usize> = remaining_tiny.iter().copied().collect();
+        for c in comm.iter_mut() {
+            if tiny_set.contains(c) {
+                *c = target_rem;
+            }
+        }
+        remainder_cid = Some(target_rem);
+    }
+
+    // Phase C: Enforce readable ceiling on community count via O((N+E) + C log C) coarsening.
+    let mut cur_sizes: BTreeMap<usize, usize> = BTreeMap::new();
+    for &c in comm.iter() {
+        *cur_sizes.entry(c).or_insert(0) += 1;
+    }
+    if cur_sizes.len() > ceiling {
+        let mut comm_adj: BTreeMap<usize, HashMap<usize, f64>> = BTreeMap::new();
+        for (u, edges) in full_adj.iter().enumerate() {
+            let cu = comm[u];
+            for &(v, w) in edges {
+                let cv = comm[v];
+                if cu != cv {
+                    *comm_adj.entry(cu).or_default().entry(cv).or_insert(0.0) += w;
+                }
+            }
+        }
+        let mut by_size: BTreeSet<(usize, usize)> =
+            cur_sizes.iter().map(|(&c, &sz)| (sz, c)).collect();
+        let mut parent: HashMap<usize, usize> = HashMap::new();
+
+        while cur_sizes.len() > ceiling {
+            let Some(&(sz, c)) = by_size.iter().next() else {
+                break;
+            };
+            by_size.remove(&(sz, c));
+            if Some(c) == remainder_cid && !by_size.is_empty() {
+                // Keep remainder as the sink rather than merging it into a domain cluster if other small clusters remain.
+                let next_opt = by_size.iter().copied().next();
+                if let Some((sz2, c2)) = next_opt {
+                    by_size.remove(&(sz2, c2));
+                    by_size.insert((sz, c));
+                    let target = pick_merge_target(c2, remainder_cid, &comm_adj, &cur_sizes);
+                    merge_comm_in_maps(
+                        c2,
+                        target,
+                        &mut cur_sizes,
+                        &mut comm_adj,
+                        &mut by_size,
+                        &mut parent,
+                    );
+                    continue;
+                }
+            }
+            let target = pick_merge_target(c, remainder_cid, &comm_adj, &cur_sizes);
+            if target == c {
+                break;
+            }
+            if remainder_cid.is_none() && comm_adj.get(&c).is_none_or(HashMap::is_empty) {
+                remainder_cid = Some(target);
+            }
+            merge_comm_in_maps(
+                c,
+                target,
+                &mut cur_sizes,
+                &mut comm_adj,
+                &mut by_size,
+                &mut parent,
+            );
+        }
+
+        for c in comm.iter_mut() {
+            *c = comm_uf_find(&mut parent, *c);
+        }
+        remainder_cid = remainder_cid.map(|r| comm_uf_find(&mut parent, r));
+    }
+
+    // Compact IDs canonically and track where `remainder_cid` landed.
+    let mut remap: HashMap<usize, usize> = HashMap::new();
+    let mut next_id = 0usize;
+    for c in comm.iter_mut() {
+        let mapped = *remap.entry(*c).or_insert_with(|| {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        *c = mapped;
+    }
+    remainder_cid.and_then(|r| remap.get(&r).copied())
+}
+
+fn pick_merge_target(
+    c: usize,
+    remainder_cid: Option<usize>,
+    comm_adj: &BTreeMap<usize, HashMap<usize, f64>>,
+    cur_sizes: &BTreeMap<usize, usize>,
+) -> usize {
+    if let Some(nbrs) = comm_adj.get(&c) {
+        let mut best: Option<(usize, f64, usize)> = None;
+        for (&nc, &w) in nbrs {
+            if nc == c || !cur_sizes.contains_key(&nc) {
+                continue;
+            }
+            let nsz = cur_sizes[&nc];
+            let better = match best {
+                None => true,
+                Some((pid, pw, psz)) => {
+                    w > pw + 1e-12
+                        || ((w - pw).abs() <= 1e-12 && (nsz < psz || (nsz == psz && nc < pid)))
+                }
+            };
+            if better {
+                best = Some((nc, w, nsz));
+            }
+        }
+        if let Some((target, _, _)) = best {
+            return target;
+        }
+    }
+    if let Some(rem) = remainder_cid {
+        if rem != c && cur_sizes.contains_key(&rem) {
+            return rem;
+        }
+    }
+    // Disconnected fallback: merge into the smallest other community.
+    cur_sizes
+        .iter()
+        .filter(|&(&id, _)| id != c)
+        .min_by_key(|&(&id, &sz)| (sz, id))
+        .map(|(&id, _)| id)
+        .unwrap_or(c)
+}
+
+fn merge_comm_in_maps(
+    src: usize,
+    dst: usize,
+    cur_sizes: &mut BTreeMap<usize, usize>,
+    comm_adj: &mut BTreeMap<usize, HashMap<usize, f64>>,
+    by_size: &mut BTreeSet<(usize, usize)>,
+    parent: &mut HashMap<usize, usize>,
+) {
+    let src_sz = cur_sizes.remove(&src).unwrap_or(0);
+    let old_dst_sz = *cur_sizes.get(&dst).unwrap_or(&0);
+    by_size.remove(&(old_dst_sz, dst));
+    let new_dst_sz = old_dst_sz + src_sz;
+    cur_sizes.insert(dst, new_dst_sz);
+    by_size.insert((new_dst_sz, dst));
+    parent.insert(src, dst);
+
+    if let Some(src_nbrs) = comm_adj.remove(&src) {
+        for (nbr, w) in src_nbrs {
+            if let Some(m) = comm_adj.get_mut(&nbr) {
+                m.remove(&src);
+                if nbr != dst {
+                    *m.entry(dst).or_insert(0.0) += w;
+                }
+            }
+            if nbr != dst {
+                *comm_adj.entry(dst).or_default().entry(nbr).or_insert(0.0) += w;
+            }
+        }
+    }
+}
+
+/// Collect ranked candidate tokens for a community from member file paths and labels.
+fn community_ranked_tokens(graph: &AtlasGraph, members: &[u32]) -> Vec<(String, usize)> {
+    let mut token_member_votes: BTreeMap<String, usize> = BTreeMap::new();
     for &nid in members {
         let Some(node) = graph.nodes.get(nid as usize) else {
             continue;
@@ -821,9 +1118,15 @@ fn derive_community_label(graph: &AtlasGraph, members: &[u32], comm_id: u32) -> 
             *token_member_votes.entry(tok).or_insert(0) += 1;
         }
     }
-
     let mut ranked: Vec<(String, usize)> = token_member_votes.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+}
+
+/// Derive a human-readable strict-majority community label from member file paths and labels.
+fn derive_community_label(graph: &AtlasGraph, members: &[u32], comm_id: u32) -> String {
+    let total = members.len().max(1);
+    let ranked = community_ranked_tokens(graph, members);
 
     if let Some((top_tok, top_votes)) = ranked.first() {
         // Strict majority (> 50% of members share this token) -> single crisp label.
@@ -839,6 +1142,75 @@ fn derive_community_label(graph: &AtlasGraph, members: &[u32], comm_id: u32) -> 
     }
 
     format!("Subsystem-{comm_id}")
+}
+
+/// Ensures every community in `communities` has a distinct, human-readable label by
+/// disambiguating collisions with each community's top distinguishing token (or `#id` as last resort).
+fn disambiguate_community_labels(graph: &AtlasGraph, communities: &mut [CommunityInfo]) {
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, c) in communities.iter().enumerate() {
+        groups
+            .entry(c.label.to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut used_lower: BTreeSet<String> = communities
+        .iter()
+        .map(|c| c.label.to_ascii_lowercase())
+        .collect();
+
+    for (_, idxs) in groups {
+        if idxs.len() <= 1 {
+            continue;
+        }
+        // Gather ranked tokens for each colliding community.
+        let ranked_per: Vec<Vec<(String, usize)>> = idxs
+            .iter()
+            .map(|&i| community_ranked_tokens(graph, &communities[i].members))
+            .collect();
+
+        // Count how many colliding communities feature each token in their top 3 so we pick distinguishing ones.
+        let mut token_group_freq: HashMap<String, usize> = HashMap::new();
+        for ranked in &ranked_per {
+            for (tok, _) in ranked.iter().take(4) {
+                *token_group_freq.entry(tok.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let base_label = communities[idxs[0]].label.clone();
+        let base_words: BTreeSet<String> =
+            split_identifier_tokens(&base_label).into_iter().collect();
+
+        for (pos, &ci) in idxs.iter().enumerate() {
+            let ranked = &ranked_per[pos];
+            // Pick highest-voted token not already in base_label, preferring tokens unique to this cluster.
+            let qualifier = ranked
+                .iter()
+                .filter(|(t, _)| !base_words.contains(t))
+                .min_by_key(|(t, votes)| {
+                    let freq = *token_group_freq.get(t).unwrap_or(&1);
+                    (freq, std::cmp::Reverse(*votes), t.clone())
+                })
+                .map(|(t, _)| title_case(t));
+
+            let candidate = if let Some(q) = qualifier {
+                let proposed = format!("{base_label} ({q})");
+                if used_lower.insert(proposed.to_ascii_lowercase()) {
+                    proposed
+                } else {
+                    let fallback = format!("{base_label} ({q} #{})", communities[ci].id);
+                    used_lower.insert(fallback.to_ascii_lowercase());
+                    fallback
+                }
+            } else {
+                let fallback = format!("{base_label} (#{})", communities[ci].id);
+                used_lower.insert(fallback.to_ascii_lowercase());
+                fallback
+            };
+            communities[ci].label = candidate;
+        }
+    }
 }
 
 /// Run deterministic Leiden + Louvain clustering with optional hub exclusion and cross-build ID stability.
@@ -887,8 +1259,18 @@ pub fn run_clustering_with_config(
         run_leiden_hierarchy(&full_adj, &full_loops, config.resolution)
     };
 
-    split_oversized_and_low_cohesion(graph, &full_adj, &full_loops, &mut comm, config);
+    let mut effective_cfg = config.clone();
+    // Scale the default max_community_size on larger graphs so splitting never shatters a big repo
+    // into thousands of tiny slivers. Callers passing a custom `max_community_size` keep their cap.
+    if effective_cfg.max_community_size == ClusterConfig::default().max_community_size && n > 200 {
+        let ceiling = max_readable_communities(n);
+        let scaled = (n / (ceiling / 2).max(1)).max(effective_cfg.max_community_size);
+        effective_cfg.max_community_size = scaled;
+    }
+
+    split_oversized_and_low_cohesion(graph, &full_adj, &full_loops, &mut comm, &effective_cfg);
     compact_communities_canonical(&mut comm);
+    let remainder_comm_idx = fold_tiny_and_enforce_ceiling(&full_adj, &mut comm, n);
 
     let stats = compute_comm_stats(graph, &comm);
     struct DraftComm {
@@ -898,11 +1280,12 @@ pub fn run_clustering_with_config(
         cohesion: f64,
         signature: String,
         sig_tokens: BTreeSet<String>,
+        is_remainder: bool,
     }
 
     let mut drafts: Vec<DraftComm> = stats
-        .into_values()
-        .map(|(members, internal, external, cohesion)| {
+        .into_iter()
+        .map(|(raw_cid, (members, internal, external, cohesion))| {
             let (signature, sig_tokens) = compute_community_signature(graph, &members);
             DraftComm {
                 members,
@@ -911,6 +1294,7 @@ pub fn run_clustering_with_config(
                 cohesion,
                 signature,
                 sig_tokens,
+                is_remainder: remainder_comm_idx == Some(raw_cid),
             }
         })
         .collect();
@@ -978,9 +1362,13 @@ pub fn run_clustering_with_config(
                 id
             }
         };
-        let label = match inherited_labels[di].take() {
-            Some(lbl) => lbl,
-            None => derive_community_label(graph, &draft.members, cid),
+        let label = if draft.is_remainder {
+            "Other / Unlinked".to_string()
+        } else {
+            match inherited_labels[di].take() {
+                Some(lbl) => lbl,
+                None => derive_community_label(graph, &draft.members, cid),
+            }
         };
         for &nid in &draft.members {
             if let Some(node) = graph.nodes.get_mut(nid as usize) {
@@ -999,6 +1387,7 @@ pub fn run_clustering_with_config(
     }
 
     communities.sort_by_key(|c| c.id);
+    disambiguate_community_labels(graph, &mut communities);
     graph.communities = communities;
 }
 
@@ -1289,5 +1678,111 @@ mod tests {
             Some("Monolith Core")
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn folds_singletons_enforces_scaled_ceiling_and_keeps_labels_distinct() {
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+
+        // 1. Two dense clusters under the same parent folder `src/velum/` to trigger label collision.
+        for (sub, prefix) in [("privacy", "priv"), ("deflate", "defl")] {
+            for i in 0..8 {
+                let id = format!("src/velum/{sub}.rs::{prefix}_fn_{i}");
+                nodes.push(RawNode {
+                    canonical_id: id,
+                    label: format!("{prefix}_fn_{i}"),
+                    kind: NodeKind::Function,
+                    language: "rust".to_string(),
+                    source_file: format!("src/velum/{sub}.rs"),
+                    source_line: (i + 1) as u32,
+                    confidence: Confidence::Extracted,
+                    rationale: None,
+                    metadata: BTreeMap::new(),
+                });
+            }
+            for i in 0..8 {
+                for j in (i + 1)..8 {
+                    edges.push(RawEdge {
+                        src_canonical: format!("src/velum/{sub}.rs::{prefix}_fn_{i}"),
+                        tgt_canonical: format!("src/velum/{sub}.rs::{prefix}_fn_{j}"),
+                        relation: "calls".to_string(),
+                        confidence: Confidence::Extracted,
+                        confidence_score: 1.0,
+                        weight: 1.0,
+                        context: String::new(),
+                        source_file: format!("src/velum/{sub}.rs"),
+                        source_location: format!("src/velum/{sub}.rs:1"),
+                        metadata: BTreeMap::new(),
+                    });
+                }
+            }
+        }
+
+        // 2. 120 disconnected singleton nodes (previously created 120 singleton communities!).
+        for i in 0..120 {
+            nodes.push(RawNode {
+                canonical_id: format!("docs/orphan_{i:03}.md::note_{i:03}"),
+                label: format!("note_{i:03}"),
+                kind: NodeKind::Heading,
+                language: "markdown".to_string(),
+                source_file: format!("docs/orphan_{i:03}.md"),
+                source_line: 1,
+                confidence: Confidence::Extracted,
+                rationale: None,
+                metadata: BTreeMap::new(),
+            });
+        }
+
+        let mut g = build_graph(
+            "readable-comm",
+            &[ExtractedUnit {
+                source_file: "src/lib.rs".to_string(),
+                content_sha256: "rc".to_string(),
+                language: "rust".to_string(),
+                tier: "line_heuristics".to_string(),
+                nodes,
+                edges,
+                hyperedges: Vec::new(),
+                unresolved_calls: Vec::new(),
+            }],
+        );
+
+        run_clustering(&mut g, None, false);
+
+        let ceiling = max_readable_communities(g.node_count());
+        assert!(
+            g.communities.len() <= ceiling,
+            "community count {} must respect scaled ceiling {}",
+            g.communities.len(),
+            ceiling
+        );
+        assert!(
+            g.communities.len() <= 6,
+            "120 singletons must fold into named remainder, got {} communities",
+            g.communities.len()
+        );
+        // Every node must still be assigned a community.
+        assert!(g.nodes.iter().all(|n| n.community.is_some()));
+        // All community labels must be strictly distinct.
+        let labels_lower: BTreeSet<String> = g
+            .communities
+            .iter()
+            .map(|c| c.label.to_ascii_lowercase())
+            .collect();
+        assert_eq!(
+            labels_lower.len(),
+            g.communities.len(),
+            "community labels must not repeat: {:?}",
+            g.communities.iter().map(|c| &c.label).collect::<Vec<_>>()
+        );
+        // Named remainder must hold the folded singletons.
+        assert!(
+            g.communities
+                .iter()
+                .any(|c| c.label.contains("Other / Unlinked")),
+            "expected named remainder community, got {:?}",
+            g.communities.iter().map(|c| &c.label).collect::<Vec<_>>()
+        );
     }
 }

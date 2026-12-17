@@ -448,7 +448,7 @@ pub fn extract_cobol(rel_path: &str, content: &str) -> ExtractedUnit {
                     source_line: cl.line_no,
                     confidence: Confidence::Extracted,
                     rationale: None,
-                    metadata: BTreeMap::new(),
+                    metadata: BTreeMap::from([("site_role".to_string(), "reference".to_string())]),
                 });
             }
             let src = program_id
@@ -507,17 +507,21 @@ pub fn extract_cobol(rel_path: &str, content: &str) -> ExtractedUnit {
                     rationale: None,
                     metadata: BTreeMap::from([("program".to_string(), owner_prog)]),
                 });
-                let container = program_id.clone().unwrap_or_else(|| file_id.clone());
-                edges.push(make_cobol_edge(
-                    &container,
-                    &para_id,
-                    "defines",
-                    Confidence::Extracted,
-                    &norm_path,
-                    cl.line_no,
-                    "COBOL paragraph",
-                ));
+            } else if let Some(existing) = nodes.iter_mut().find(|n| n.canonical_id == para_id) {
+                // Upgrade an earlier forward PERFORM reference to the actual paragraph definition line.
+                existing.source_line = cl.line_no;
+                existing.metadata.remove("site_role");
             }
+            let container = program_id.clone().unwrap_or_else(|| file_id.clone());
+            edges.push(make_cobol_edge(
+                &container,
+                &para_id,
+                "defines",
+                Confidence::Extracted,
+                &norm_path,
+                cl.line_no,
+                "COBOL paragraph",
+            ));
             current_para_id = Some(para_id);
             continue;
         }
@@ -546,10 +550,13 @@ pub fn extract_cobol(rel_path: &str, content: &str) -> ExtractedUnit {
                         Confidence::Inferred
                     },
                     rationale: None,
-                    metadata: BTreeMap::from([(
-                        "call_mode".to_string(),
-                        if is_literal { "static" } else { "dynamic" }.to_string(),
-                    )]),
+                    metadata: BTreeMap::from([
+                        (
+                            "call_mode".to_string(),
+                            if is_literal { "static" } else { "dynamic" }.to_string(),
+                        ),
+                        ("site_role".to_string(), "reference".to_string()),
+                    ]),
                 });
             }
             edges.push(make_cobol_edge(
@@ -588,7 +595,10 @@ pub fn extract_cobol(rel_path: &str, content: &str) -> ExtractedUnit {
                     source_line: cl.line_no,
                     confidence: Confidence::Extracted,
                     rationale: None,
-                    metadata: BTreeMap::from([("program".to_string(), owner_prog)]),
+                    metadata: BTreeMap::from([
+                        ("program".to_string(), owner_prog),
+                        ("site_role".to_string(), "reference".to_string()),
+                    ]),
                 });
             }
             edges.push(make_cobol_edge(
@@ -610,7 +620,7 @@ pub fn extract_cobol(rel_path: &str, content: &str) -> ExtractedUnit {
         source_file: norm_path,
         content_sha256: sha,
         language: "cobol".to_string(),
-        tier: "ast".to_string(),
+        tier: "line_heuristics".to_string(),
         nodes,
         edges,
         hyperedges: Vec::new(),
@@ -881,7 +891,10 @@ fn parse_exec_sql(
                     source_line: line_no,
                     confidence: Confidence::Extracted,
                     rationale: None,
-                    metadata: BTreeMap::from([("sql_include".to_string(), "true".to_string())]),
+                    metadata: BTreeMap::from([
+                        ("sql_include".to_string(), "true".to_string()),
+                        ("site_role".to_string(), "reference".to_string()),
+                    ]),
                 });
             }
             edges.push(make_cobol_edge(
@@ -916,7 +929,10 @@ fn parse_exec_sql(
                     source_line: line_no,
                     confidence: Confidence::Extracted,
                     rationale: None,
-                    metadata: BTreeMap::from([("dialect".to_string(), "db2_dclgen".to_string())]),
+                    metadata: BTreeMap::from([
+                        ("dialect".to_string(), "db2_dclgen".to_string()),
+                        ("site_role".to_string(), "reference".to_string()),
+                    ]),
                 });
             }
             edges.push(make_cobol_edge(
@@ -1028,7 +1044,10 @@ fn parse_exec_sql(
                 source_line: line_no,
                 confidence: Confidence::Extracted,
                 rationale: None,
-                metadata: BTreeMap::from([("dialect".to_string(), "db2".to_string())]),
+                metadata: BTreeMap::from([
+                    ("dialect".to_string(), "db2".to_string()),
+                    ("site_role".to_string(), "reference".to_string()),
+                ]),
             });
         }
         edges.push(make_cobol_edge(
@@ -1054,7 +1073,10 @@ fn parse_exec_sql(
                 source_line: line_no,
                 confidence: Confidence::Extracted,
                 rationale: None,
-                metadata: BTreeMap::from([("dialect".to_string(), "db2".to_string())]),
+                metadata: BTreeMap::from([
+                    ("dialect".to_string(), "db2".to_string()),
+                    ("site_role".to_string(), "reference".to_string()),
+                ]),
             });
         }
         edges.push(make_cobol_edge(
@@ -1233,7 +1255,10 @@ fn parse_exec_cics(
                 source_line: line_no,
                 confidence: conf,
                 rationale: None,
-                metadata: BTreeMap::from([("cics_op".to_string(), op.to_string())]),
+                metadata: BTreeMap::from([
+                    ("cics_op".to_string(), op.to_string()),
+                    ("site_role".to_string(), "reference".to_string()),
+                ]),
             });
         }
         let mut edge = make_cobol_edge(

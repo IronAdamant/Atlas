@@ -22,42 +22,63 @@ pub struct QuerySubgraphResult {
     pub truncated: bool,
 }
 
+fn node_to_compact_json(graph: &AtlasGraph, n: &AtlasNode, is_seed: bool) -> JsonValue {
+    let mut fields = vec![
+        ("id", JsonValue::Int(n.id as i64)),
+        ("canonical_id", JsonValue::Str(n.canonical_id.clone())),
+        ("label", JsonValue::Str(n.label.clone())),
+        ("kind", JsonValue::Str(n.kind.as_str().into())),
+        ("language", JsonValue::Str(n.language.clone())),
+        ("source_file", JsonValue::Str(n.source_file.clone())),
+        ("source_line", JsonValue::Int(n.source_line as i64)),
+        ("degree", JsonValue::Int(graph.degree(n.id) as i64)),
+    ];
+    if let Some(c) = n.community {
+        fields.push(("community", JsonValue::Int(c as i64)));
+    }
+    if n.centrality > 0.0 {
+        fields.push(("centrality", JsonValue::Float(n.centrality)));
+    }
+    if is_seed {
+        fields.push(("is_seed", JsonValue::Bool(true)));
+    }
+    if n.is_god_node {
+        fields.push(("is_god_node", JsonValue::Bool(true)));
+    }
+    if let Some(ref r) = n.rationale {
+        fields.push(("rationale", JsonValue::Str(r.clone())));
+    }
+    JsonValue::object(fields)
+}
+
+fn edge_to_compact_json(graph: &AtlasGraph, e: &AtlasEdge) -> Option<JsonValue> {
+    let src = graph.nodes.get(e.src as usize)?;
+    let tgt = graph.nodes.get(e.tgt as usize)?;
+    let mut fields = vec![
+        ("source", JsonValue::Str(src.canonical_id.clone())),
+        ("relation", JsonValue::Str(e.relation.clone())),
+        ("target", JsonValue::Str(tgt.canonical_id.clone())),
+        ("confidence", JsonValue::Str(e.confidence.as_str().into())),
+    ];
+    if !e.source_location.is_empty() {
+        fields.push(("source_location", JsonValue::Str(e.source_location.clone())));
+    }
+    if !e.context.is_empty() {
+        fields.push(("context", JsonValue::Str(e.context.clone())));
+    }
+    Some(JsonValue::object(fields))
+}
+
 impl QuerySubgraphResult {
     pub fn to_json(&self, graph: &AtlasGraph) -> JsonValue {
         let seed_set: HashSet<u32> = self.seed_ids.iter().copied().collect();
+        let found = !self.node_ids.is_empty();
         let nodes = JsonValue::Array(
             self.node_ids
                 .iter()
                 .filter_map(|&nid| {
                     let n = graph.nodes.get(nid as usize)?;
-                    Some(JsonValue::object(vec![
-                        ("canonical_id", JsonValue::Str(n.canonical_id.clone())),
-                        ("centrality", JsonValue::Float(n.centrality)),
-                        (
-                            "community",
-                            match n.community {
-                                Some(c) => JsonValue::Int(c as i64),
-                                None => JsonValue::Null,
-                            },
-                        ),
-                        ("degree", JsonValue::Int(graph.degree(n.id) as i64)),
-                        ("id", JsonValue::Int(n.id as i64)),
-                        ("is_god_node", JsonValue::Bool(n.is_god_node)),
-                        ("is_seed", JsonValue::Bool(seed_set.contains(&n.id))),
-                        ("kind", JsonValue::Str(n.kind.as_str().into())),
-                        ("label", JsonValue::Str(n.label.clone())),
-                        ("language", JsonValue::Str(n.language.clone())),
-                        (
-                            "rationale",
-                            match &n.rationale {
-                                Some(r) => JsonValue::Str(r.clone()),
-                                None => JsonValue::Null,
-                            },
-                        ),
-                        ("repo", JsonValue::Str(n.repo.clone())),
-                        ("source_file", JsonValue::Str(n.source_file.clone())),
-                        ("source_line", JsonValue::Int(n.source_line as i64)),
-                    ]))
+                    Some(node_to_compact_json(graph, n, seed_set.contains(&n.id)))
                 })
                 .collect(),
         );
@@ -67,56 +88,61 @@ impl QuerySubgraphResult {
                 .iter()
                 .filter_map(|&eid| {
                     let e = graph.edges.get(eid as usize)?;
-                    let src = graph.nodes.get(e.src as usize)?;
-                    let tgt = graph.nodes.get(e.tgt as usize)?;
-                    Some(JsonValue::object(vec![
-                        ("confidence", JsonValue::Str(e.confidence.as_str().into())),
-                        ("confidence_score", JsonValue::Float(e.confidence_score)),
-                        ("context", JsonValue::Str(e.context.clone())),
-                        ("id", JsonValue::Int(e.id as i64)),
-                        ("relation", JsonValue::Str(e.relation.clone())),
-                        ("source", JsonValue::Str(src.canonical_id.clone())),
-                        ("source_location", JsonValue::Str(e.source_location.clone())),
-                        ("target", JsonValue::Str(tgt.canonical_id.clone())),
-                        ("weight", JsonValue::Float(e.weight)),
-                    ]))
+                    edge_to_compact_json(graph, e)
                 })
                 .collect(),
         );
 
-        JsonValue::object(vec![
+        let seeds = JsonValue::Array(
+            self.seed_ids
+                .iter()
+                .filter_map(|&id| {
+                    graph
+                        .nodes
+                        .get(id as usize)
+                        .map(|n| JsonValue::Str(n.canonical_id.clone()))
+                })
+                .collect(),
+        );
+
+        let mut fields = vec![
+            ("found", JsonValue::Bool(found)),
+            ("query", JsonValue::Str(self.query.clone())),
+            ("node_count", JsonValue::Int(self.node_ids.len() as i64)),
+            ("edge_count", JsonValue::Int(self.edge_ids.len() as i64)),
+            ("seeds", seeds),
+            ("nodes", nodes),
+            ("edges", edges),
+            ("truncated", JsonValue::Bool(self.truncated)),
+            ("used_fuzzy", JsonValue::Bool(self.used_fuzzy)),
             ("approx_chars", JsonValue::Int(self.approx_chars as i64)),
-            (
-                "blocked_hubs",
+        ];
+        if !self.blocked_hubs.is_empty() {
+            fields.push((
+                "expansion_stopped_at_hubs",
                 JsonValue::Array(
                     self.blocked_hubs
                         .iter()
                         .map(|s| JsonValue::Str(s.clone()))
                         .collect(),
                 ),
-            ),
-            ("edge_count", JsonValue::Int(self.edge_ids.len() as i64)),
-            ("edges", edges),
-            ("node_count", JsonValue::Int(self.node_ids.len() as i64)),
-            ("nodes", nodes),
-            ("query", JsonValue::Str(self.query.clone())),
-            (
-                "seeds",
-                JsonValue::Array(
-                    self.seed_ids
-                        .iter()
-                        .filter_map(|&id| {
-                            graph
-                                .nodes
-                                .get(id as usize)
-                                .map(|n| JsonValue::Str(n.canonical_id.clone()))
-                        })
-                        .collect(),
-                ),
-            ),
-            ("truncated", JsonValue::Bool(self.truncated)),
-            ("used_fuzzy", JsonValue::Bool(self.used_fuzzy)),
-        ])
+            ));
+        }
+        if !found {
+            fields.push((
+                "why_empty",
+                JsonValue::Str(format!(
+                    "No nodes in the graph matched '{}' (searched {} nodes); check spelling or try a broader symbol or file name.",
+                    self.query,
+                    graph.node_count()
+                )),
+            ));
+        }
+        JsonValue::object(fields)
+    }
+
+    pub fn to_compact_json_string(&self, graph: &AtlasGraph) -> String {
+        self.to_json(graph).to_json_string()
     }
 }
 
@@ -200,20 +226,51 @@ impl PathResult {
     }
 }
 
+fn is_query_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "no" | "in"
+            | "of"
+            | "to"
+            | "at"
+            | "by"
+            | "on"
+            | "is"
+            | "or"
+            | "as"
+            | "if"
+            | "an"
+            | "be"
+            | "do"
+            | "it"
+            | "up"
+            | "the"
+            | "and"
+            | "for"
+    )
+}
+
 fn split_query_terms(input: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
 
     for raw in input.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
         let lower_raw = raw.trim().to_ascii_lowercase();
-        if lower_raw.len() >= 2 && seen.insert(lower_raw.clone()) {
+        if lower_raw.len() >= 2 && !is_query_stopword(&lower_raw) && seen.insert(lower_raw.clone())
+        {
             terms.push(lower_raw);
         }
         // Also split CamelCase / snake_case into sub-tokens
         for sub in split_camel_snake(raw) {
-            if sub.len() >= 2 && seen.insert(sub.clone()) {
+            if sub.len() >= 2 && !is_query_stopword(&sub) && seen.insert(sub.clone()) {
                 terms.push(sub);
             }
+        }
+    }
+    if terms.is_empty() {
+        let fallback = input.trim().to_ascii_lowercase();
+        if fallback.len() >= 2 {
+            terms.push(fallback);
         }
     }
     terms
@@ -284,16 +341,39 @@ fn node_searchable_blob(node: &AtlasNode) -> String {
     s
 }
 
-fn estimate_node_chars(node: &AtlasNode) -> usize {
-    72 + node.canonical_id.len()
-        + node.label.len()
-        + node.source_file.len()
-        + node.language.len()
-        + node.rationale.as_ref().map_or(0, String::len)
+fn exact_node_json_chars(graph: &AtlasGraph, node: &AtlasNode, is_seed: bool) -> usize {
+    node_to_compact_json(graph, node, is_seed)
+        .to_json_string()
+        .len()
+        + 1
 }
 
-fn estimate_edge_chars(edge: &AtlasEdge) -> usize {
-    56 + edge.relation.len() + edge.context.len() + edge.source_location.len()
+fn exact_edge_json_chars(graph: &AtlasGraph, edge: &AtlasEdge) -> usize {
+    edge_to_compact_json(graph, edge).map_or(0, |v| v.to_json_string().len() + 1)
+}
+
+fn edge_display_priority(graph: &AtlasGraph, edge: &AtlasEdge) -> u8 {
+    let src_is_doc = graph.nodes.get(edge.src as usize).is_some_and(|n| {
+        matches!(
+            n.kind,
+            NodeKind::Document | NodeKind::Heading | NodeKind::Rationale | NodeKind::Adr
+        )
+    });
+    let tgt_is_doc = graph.nodes.get(edge.tgt as usize).is_some_and(|n| {
+        matches!(
+            n.kind,
+            NodeKind::Document | NodeKind::Heading | NodeKind::Rationale | NodeKind::Adr
+        )
+    });
+    if src_is_doc || tgt_is_doc {
+        return 0;
+    }
+    match edge.relation.as_str() {
+        "calls" | "dispatches_to" | "implements" | "inherits" | "reads_from" | "writes_to"
+        | "cobol_calls" | "cobol_copies" => 3,
+        "defines" | "imports" => 2,
+        _ => 1,
+    }
 }
 
 fn hop_strength_of(edge: &AtlasEdge) -> f64 {
@@ -562,7 +642,7 @@ pub fn query_subgraph(
     // Hub-transit-blocked BFS expansion up to depth 2.
     let avg_deg = (2 * graph.edge_count()) / n.max(1);
     let hub_degree_threshold = if n >= 8 {
-        (avg_deg * 3).max(12)
+        (avg_deg * 8).max(40)
     } else {
         usize::MAX
     };
@@ -582,10 +662,12 @@ pub fn query_subgraph(
         if depth >= 2 {
             continue;
         }
-        // Hub-transit blocking: never expand BFS transit through a non-seed God Node / hub!
+        // Hub-transit blocking: never expand BFS transit through a non-seed, non-matching God Node / hub.
         let is_hub = graph.nodes[u as usize].is_god_node || graph.degree(u) >= hub_degree_threshold;
-        if !seed_set.contains(&u) && is_hub {
-            blocked_hubs_set.insert(graph.nodes[u as usize].canonical_id.clone());
+        if !seed_set.contains(&u) && scores[u as usize] <= 0.0 && is_hub {
+            if blocked_hubs_set.len() < 10 {
+                blocked_hubs_set.insert(graph.nodes[u as usize].canonical_id.clone());
+            }
             continue;
         }
 
@@ -602,7 +684,8 @@ pub fn query_subgraph(
             if v == u {
                 continue;
             }
-            incident.push((v, hop_strength_of(edge)));
+            let prio = edge_display_priority(graph, edge) as f64 * 0.25;
+            incident.push((v, hop_strength_of(edge) + prio));
         }
         incident.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -614,9 +697,11 @@ pub fn query_subgraph(
                 rank_map.insert(v, cand_rank);
                 let v_is_hub =
                     graph.nodes[v as usize].is_god_node || graph.degree(v) >= hub_degree_threshold;
-                if !seed_set.contains(&v) && v_is_hub {
-                    blocked_hubs_set.insert(graph.nodes[v as usize].canonical_id.clone());
-                    // Include hub as leaf boundary, do NOT push to queue for transit!
+                if !seed_set.contains(&v) && scores[v as usize] <= 0.0 && v_is_hub {
+                    if blocked_hubs_set.len() < 10 {
+                        blocked_hubs_set.insert(graph.nodes[v as usize].canonical_id.clone());
+                    }
+                    // Include hub as leaf boundary, do NOT push to queue for transit.
                 } else {
                     queue.push_back((v, next_depth));
                 }
@@ -639,41 +724,37 @@ pub fn query_subgraph(
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    // Seed-protected budget packing (`max_nodes`, `max_chars`).
+    let blocked_hubs: Vec<String> = blocked_hubs_set.into_iter().collect();
+
+    // Base JSON envelope overhead for exact compact `max_chars` packing.
+    let envelope_base_chars = 160
+        + query.len()
+        + blocked_hubs.iter().map(|s| s.len() + 3).sum::<usize>()
+        + if blocked_hubs.is_empty() { 0 } else { 32 };
+
+    // Seed-protected budget packing (`max_nodes`, `max_chars`) using actual compact JSON sizes.
     let mut selected_nodes: Vec<u32> = Vec::new();
     let mut selected_set: HashSet<u32> = HashSet::new();
-    let mut approx_chars = 0usize;
+    let mut approx_chars = envelope_base_chars;
     let mut truncated = false;
 
-    for (nid, depth, _) in candidates {
+    for (nid, _depth, _) in candidates {
         if selected_nodes.len() >= max_nodes {
             truncated = true;
             break;
         }
-        let node_cost = estimate_node_chars(&graph.nodes[nid as usize]);
-        // Estimate newly induced edge cost if we add `nid`.
-        let mut new_edge_cost = 0usize;
-        for &eid in graph
-            .out_edge_ids(nid)
-            .iter()
-            .chain(graph.in_edge_ids(nid).iter())
-        {
-            if let Some(edge) = graph.edges.get(eid as usize) {
-                let other = if edge.src == nid { edge.tgt } else { edge.src };
-                if selected_set.contains(&other) {
-                    new_edge_cost += estimate_edge_chars(edge);
-                }
-            }
-        }
-
-        let projected = approx_chars + node_cost + new_edge_cost;
+        let is_seed = seed_set.contains(&nid);
+        let node = &graph.nodes[nid as usize];
+        let seed_entry_cost = if is_seed {
+            node.canonical_id.len() + 3
+        } else {
+            0
+        };
+        let node_cost = exact_node_json_chars(graph, node, is_seed) + seed_entry_cost;
+        let projected = approx_chars + node_cost;
         if projected > char_budget && !selected_nodes.is_empty() {
-            // Protect top seeds if they can fit within a small grace margin only when no non-seeds packed;
-            // strictly honor max_chars for all subsequent entries!
-            if depth > 0 || approx_chars >= char_budget {
-                truncated = true;
-                continue;
-            }
+            truncated = true;
+            continue;
         }
 
         selected_nodes.push(nid);
@@ -681,37 +762,78 @@ pub fn query_subgraph(
         approx_chars = projected;
     }
 
-    // Compute all induced subgraph edges between selected nodes.
-    let mut edge_ids: Vec<u32> = graph
+    // Compute induced subgraph edges between selected nodes, prioritizing real code/SQL/COBOL edges over doc links.
+    let mut all_edge_ids: Vec<u32> = graph
         .edges
         .iter()
         .filter(|e| selected_set.contains(&e.src) && selected_set.contains(&e.tgt))
         .map(|e| e.id)
         .collect();
-    edge_ids.sort_by(|&a, &b| {
+    all_edge_ids.sort_by(|&a, &b| {
         let ea = &graph.edges[a as usize];
         let eb = &graph.edges[b as usize];
-        eb.confidence
-            .cmp(&ea.confidence)
+        edge_display_priority(graph, eb)
+            .cmp(&edge_display_priority(graph, ea))
+            .then_with(|| eb.confidence.cmp(&ea.confidence))
             .then_with(|| hop_strength_of(eb).total_cmp(&hop_strength_of(ea)))
             .then_with(|| a.cmp(&b))
     });
+
+    // Pack induced edges within remaining `char_budget` so actual serialized JSON never exceeds `max_chars`.
+    let mut edge_ids: Vec<u32> = Vec::new();
+    for eid in all_edge_ids {
+        let edge_cost = exact_edge_json_chars(graph, &graph.edges[eid as usize]);
+        if approx_chars + edge_cost > char_budget {
+            truncated = true;
+            continue;
+        }
+        edge_ids.push(eid);
+        approx_chars += edge_cost;
+    }
 
     let kept_seeds: Vec<u32> = seed_ids
         .into_iter()
         .filter(|id| selected_set.contains(id))
         .collect();
 
-    QuerySubgraphResult {
+    let mut result = QuerySubgraphResult {
         query: query.to_string(),
         seed_ids: kept_seeds,
         node_ids: selected_nodes,
         edge_ids,
-        blocked_hubs: blocked_hubs_set.into_iter().collect(),
+        blocked_hubs,
         used_fuzzy,
-        approx_chars,
+        approx_chars: 0,
         truncated,
+    };
+
+    // Final exact verification pass against compact JSON length so `max_chars` is strictly respected.
+    if char_budget < usize::MAX {
+        loop {
+            let actual = result.to_json(graph).to_json_string().len();
+            result.approx_chars = actual;
+            if actual <= char_budget {
+                break;
+            }
+            if !result.edge_ids.is_empty() {
+                result.edge_ids.pop();
+                result.truncated = true;
+            } else if result.node_ids.len() > 1 {
+                if let Some(removed) = result.node_ids.pop() {
+                    result.seed_ids.retain(|&id| id != removed);
+                }
+                result.truncated = true;
+            } else {
+                // Keep top single seed protected even if `char_budget` is smaller than one node.
+                result.truncated = true;
+                break;
+            }
+        }
+    } else {
+        result.approx_chars = result.to_json(graph).to_json_string().len();
     }
+
+    result
 }
 
 fn resolve_single_node(graph: &AtlasGraph, query: &str) -> Option<u32> {
@@ -719,6 +841,7 @@ fn resolve_single_node(graph: &AtlasGraph, query: &str) -> Option<u32> {
     if q.is_empty() || graph.nodes.is_empty() {
         return None;
     }
+    // 1. Exact canonical ID (case-sensitive, then case-insensitive)
     if let Some(&id) = graph.id_to_idx.get(q) {
         return Some(id);
     }
@@ -730,6 +853,10 @@ fn resolve_single_node(graph: &AtlasGraph, query: &str) -> Option<u32> {
     {
         return Some(node.id);
     }
+    // 2. Exact label (case-sensitive, then case-insensitive)
+    if let Some(node) = graph.nodes.iter().find(|n| n.label == q) {
+        return Some(node.id);
+    }
     if let Some(node) = graph
         .nodes
         .iter()
@@ -737,8 +864,48 @@ fn resolve_single_node(graph: &AtlasGraph, query: &str) -> Option<u32> {
     {
         return Some(node.id);
     }
-    let sub = query_subgraph(graph, q, 1, 0, true);
-    sub.seed_ids.first().copied()
+    // 3. Qualified suffix match (e.g. `Struct::method` or `module::fn`)
+    let suffix = format!("::{ql}");
+    if let Some(node) = graph
+        .nodes
+        .iter()
+        .find(|n| n.canonical_id.to_ascii_lowercase().ends_with(&suffix))
+    {
+        return Some(node.id);
+    }
+    // 4. Whole-query tight typo rescue only (never splits into partial stopwords like `no`!)
+    let qlen = ql.chars().count();
+    if qlen < 4 || ql.contains(char::is_whitespace) {
+        return None;
+    }
+    let max_edit = if qlen <= 5 { 1 } else { 2 };
+    let mut best: Option<(u32, f64)> = None;
+    for node in &graph.nodes {
+        let lbl = node.label.to_ascii_lowercase();
+        let clen = lbl.chars().count();
+        if clen < 4 || qlen.abs_diff(clen) > max_edit {
+            continue;
+        }
+        let dl = damerau_levenshtein(&ql, &lbl);
+        if dl > max_edit {
+            continue;
+        }
+        let jw = jaro_winkler(&ql, &lbl);
+        let dl_sim = 1.0 - (dl as f64 / qlen.max(clen) as f64);
+        if dl_sim >= 0.80 || jw >= 0.90 {
+            let sim = 0.55 * jw + 0.45 * dl_sim;
+            let replace = match best {
+                None => true,
+                Some((prev_id, prev_sim)) => {
+                    sim > prev_sim || ((sim - prev_sim).abs() <= 1e-12 && node.id < prev_id)
+                }
+            };
+            if replace {
+                best = Some((node.id, sim));
+            }
+        }
+    }
+    best.map(|(id, _)| id)
 }
 
 /// Enumerate up to 256 simple shortest / near-shortest paths between `src_query` and `tgt_query`
@@ -975,6 +1142,16 @@ pub fn shortest_path(
 pub fn explain_concept(graph: &AtlasGraph, query: &str, attached_memories: &[String]) -> JsonValue {
     let Some(anchor_id) = resolve_single_node(graph, query) else {
         return JsonValue::object(vec![
+            ("found", JsonValue::Bool(false)),
+            ("query", JsonValue::Str(query.to_string())),
+            (
+                "why_empty",
+                JsonValue::Str(format!(
+                    "No symbol or concept matched '{}' (searched {} nodes); check the name or call atlas_query_subgraph with a broader query.",
+                    query,
+                    graph.node_count()
+                )),
+            ),
             (
                 "attached_memories",
                 JsonValue::Array(
@@ -985,8 +1162,6 @@ pub fn explain_concept(graph: &AtlasGraph, query: &str, attached_memories: &[Str
                         .collect(),
                 ),
             ),
-            ("found", JsonValue::Bool(false)),
-            ("query", JsonValue::Str(query.to_string())),
         ]);
     };
 
@@ -1328,5 +1503,79 @@ mod tests {
         let tight = query_subgraph(&g, "auth invoice", 10, 120, false);
         assert!(!tight.node_ids.is_empty());
         assert!(tight.truncated);
+    }
+
+    #[test]
+    fn explain_returns_found_false_for_missing_symbol_and_subgraph_honors_max_chars_and_headings() {
+        let mut nodes = vec![
+            mk_node("rust::src/a.rs::no_links", "no_links", "src/a.rs"),
+            mk_node(
+                "rust::src/a.rs::is_left_boundary_no_dash",
+                "is_left_boundary_no_dash",
+                "src/a.rs",
+            ),
+            mk_node(
+                "rust::src/mesh.rs::QuadMesh_subdivide",
+                "QuadMesh_subdivide",
+                "src/mesh.rs",
+            ),
+        ];
+        let mut edges = Vec::new();
+        for i in 0..20 {
+            let id = format!("rust::src/mesh.rs::subdiv_helper_{i:02}");
+            nodes.push(mk_node(
+                &id,
+                &format!("subdiv_helper_{i:02}"),
+                "src/mesh.rs",
+            ));
+            edges.push(mk_edge(
+                "rust::src/mesh.rs::QuadMesh_subdivide",
+                &id,
+                "calls",
+                Confidence::Extracted,
+                1.0,
+            ));
+        }
+        let g = build_graph(
+            "answers",
+            &[ExtractedUnit {
+                source_file: "src/mesh.rs".to_string(),
+                content_sha256: "ans".to_string(),
+                language: "rust".to_string(),
+                tier: "line_heuristics".to_string(),
+                nodes,
+                edges,
+                hyperedges: Vec::new(),
+                unresolved_calls: Vec::new(),
+            }],
+        );
+
+        // 1. Missing symbol must return `found: false` with `why_empty` (NOT match `no_links`).
+        let missing = explain_concept(&g, "no_such_symbol_zzz", &[]);
+        assert_eq!(
+            missing.get("found").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert!(missing
+            .get("why_empty")
+            .and_then(JsonValue::as_str)
+            .is_some());
+
+        // 2. Compact serialized output strictly fits within `max_chars` (1500).
+        let res = query_subgraph(&g, "subdivide", 24, 1500, true);
+        let compact = res.to_compact_json_string(&g);
+        assert!(
+            compact.len() <= 1500,
+            "compact JSON ({} bytes) exceeded max_chars 1500",
+            compact.len()
+        );
+        // 3. Honest headings: never emits `blocked_hubs`, and matches appear under `nodes` & `seeds`.
+        let parsed = res.to_json(&g);
+        assert!(parsed.get("blocked_hubs").is_none());
+        assert_eq!(parsed.get("found").and_then(JsonValue::as_bool), Some(true));
+        let seeds = parsed.get("seeds").and_then(JsonValue::as_array).unwrap();
+        assert!(seeds
+            .iter()
+            .any(|v| v.as_str() == Some("rust::src/mesh.rs::QuadMesh_subdivide")));
     }
 }

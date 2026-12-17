@@ -593,6 +593,17 @@ fn prop(ty: &str, desc: &str) -> JsonValue {
     ])
 }
 
+fn prop_array_str(desc: &str) -> JsonValue {
+    JsonValue::object(vec![
+        ("type", JsonValue::Str("array".to_string())),
+        ("description", JsonValue::Str(desc.to_string())),
+        (
+            "items",
+            JsonValue::object(vec![("type", JsonValue::Str("string".to_string()))]),
+        ),
+    ])
+}
+
 fn read_only_ann(title: &str) -> ToolAnnotations {
     ToolAnnotations {
         title: title.to_string(),
@@ -639,14 +650,14 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             },
             ToolSpec {
                 name: "atlas_query_subgraph".to_string(),
-                description: "Token-budgeted architectural subgraph query with trigram/IDF scoring, fuzzy fallback, and hub-transit blocking.".to_string(),
+                description: "Call when exploring how a feature, module, or concept connects across files and languages. Returns a compact subgraph of matching symbols and edges within max_chars.".to_string(),
                 input_schema: schema_obj(
                     vec![
-                        ("query", prop("string", "Search query describing concepts, subsystems, or symbols.")),
-                        ("project_dir", prop("string", "Optional repository path (linked worktrees resolve to root repo).")),
+                        ("query", prop("string", "Search terms, symbol name, or file name to explore.")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
                         ("max_nodes", prop("integer", "Maximum nodes in returned subgraph (default 24).")),
-                        ("max_chars", prop("integer", "Maximum character budget (default 12000).")),
-                        ("fuzzy", prop("boolean", "Enable gated fuzzy fallback (default true).")),
+                        ("max_chars", prop("integer", "Maximum compact JSON character budget (default 12000).")),
+                        ("fuzzy", prop("boolean", "Allow typo fallback when exact terms do not match (default true).")),
                     ],
                     &["query"],
                 ),
@@ -654,26 +665,26 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             },
             ToolSpec {
                 name: "atlas_shortest_path".to_string(),
-                description: "256-path weakest-hop shortest architectural path between two concepts or entities.".to_string(),
+                description: "Call when tracing how two symbols, tables, or components connect through the graph. Returns the strongest short path and each hop's relation.".to_string(),
                 input_schema: schema_obj(
                     vec![
-                        ("source", prop("string", "Source node query or canonical ID.")),
-                        ("target", prop("string", "Target node query or canonical ID.")),
-                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("source", prop("string", "Starting symbol name or canonical ID.")),
+                        ("target", prop("string", "Destination symbol name or canonical ID.")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
                         ("max_depth", prop("integer", "Maximum hop depth (default 6).")),
                     ],
                     &["source", "target"],
                 ),
-                annotations: read_only_ann("Weakest-Hop Shortest Path"),
+                annotations: read_only_ann("Shortest Architectural Path"),
             },
             ToolSpec {
                 name: "atlas_explain_concept".to_string(),
-                description: "Explains a concept, subsystem, or entity with neighborhood, community, rationale, and optional attached memories.".to_string(),
+                description: "Call when you need a single symbol's role, community, callers/callees, and links to SQL, infrastructure, or docs. Returns found:false when no symbol matches.".to_string(),
                 input_schema: schema_obj(
                     vec![
-                        ("query", prop("string", "Concept label or canonical ID.")),
-                        ("project_dir", prop("string", "Optional repository path.")),
-                        ("attached_memories", prop("array", "Optional memory snippets to attach to the explanation.")),
+                        ("query", prop("string", "Symbol name or canonical ID to explain.")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
+                        ("attached_memories", prop_array_str("Optional note strings to attach to the explanation.")),
                     ],
                     &["query"],
                 ),
@@ -681,36 +692,36 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             },
             ToolSpec {
                 name: "atlas_communities".to_string(),
-                description: "Lists Leiden/Louvain architectural subsystems with cohesion, internal/external edges, and optional member drill-down.".to_string(),
+                description: "Call first to see the repository's high-level subsystem map before reading files. Lists clustered subsystems with distinct labels, member counts, and optional member drill-down.".to_string(),
                 input_schema: schema_obj(
                     vec![
-                        ("project_dir", prop("string", "Optional repository path.")),
-                        ("community_id", prop("integer", "Optional community ID to inspect members.")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
+                        ("community_id", prop("integer", "Optional community ID to list its member symbols.")),
                         ("limit", prop("integer", "Maximum communities to return (default 50).")),
                     ],
                     &[],
                 ),
-                annotations: read_only_ann("List Leiden Communities"),
+                annotations: read_only_ann("List Subsystems"),
             },
             ToolSpec {
                 name: "atlas_god_nodes".to_string(),
-                description: "Lists high-centrality God Nodes ranked by CSR Brandes betweenness, degree, and cross-community bridging.".to_string(),
+                description: "Call to find the highest-coupling hubs and core bottlenecks before refactoring. Lists top code and file hubs ranked by degree, centrality, and cross-subsystem links.".to_string(),
                 input_schema: schema_obj(
                     vec![
-                        ("project_dir", prop("string", "Optional repository path.")),
-                        ("limit", prop("integer", "Maximum God Nodes to return (default 20).")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
+                        ("limit", prop("integer", "Maximum hubs to return (default 20).")),
                     ],
                     &[],
                 ),
-                annotations: read_only_ann("List God Nodes"),
+                annotations: read_only_ann("List High-Coupling Hubs"),
             },
             ToolSpec {
                 name: "atlas_surprises".to_string(),
-                description: "Returns surprising cross-community and cross-modal architectural bridges (code <-> SQL/Terraform/COBOL/ADR).".to_string(),
+                description: "Call during architecture review to surface unexpected cross-subsystem or cross-modal links (code to SQL, Terraform, COBOL, or ADRs).".to_string(),
                 input_schema: schema_obj(
                     vec![
-                        ("project_dir", prop("string", "Optional repository path.")),
-                        ("limit", prop("integer", "Maximum surprising bridges (default 20).")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
+                        ("limit", prop("integer", "Maximum surprising links (default 20).")),
                     ],
                     &[],
                 ),
@@ -718,10 +729,10 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             },
             ToolSpec {
                 name: "atlas_questions".to_string(),
-                description: "Returns 5-family round-robin architectural audit questions (god_node_risk, cross_community_bridge, ambiguous_edge, isolated_rationale, cross_modal_dependency).".to_string(),
+                description: "Call when starting an unfamiliar repo audit to get concrete architectural questions about high-coupling hubs, cross-subsystem bridges, and cross-modal contracts.".to_string(),
                 input_schema: schema_obj(
                     vec![
-                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
                         ("limit", prop("integer", "Maximum questions to return (default 15).")),
                     ],
                     &[],
@@ -730,10 +741,10 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             },
             ToolSpec {
                 name: "atlas_hyperedges".to_string(),
-                description: "Lists multi-entity semantic or transactional hyperedges in the graph.".to_string(),
+                description: "Call to inspect multi-entity group relationships (such as shared transactions or workflows linking three or more nodes).".to_string(),
                 input_schema: schema_obj(
                     vec![
-                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
                         ("limit", prop("integer", "Maximum hyperedges to return (default 50).")),
                     ],
                     &[],
@@ -742,12 +753,12 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             },
             ToolSpec {
                 name: "atlas_get_section".to_string(),
-                description: "Root-confined, privacy-redacted Markdown heading section reader (blocks path traversal and symlinks).".to_string(),
+                description: "Call when you need the body of one Markdown heading from a repository document without reading the whole file (confined to repo root and secret-redacted).".to_string(),
                 input_schema: schema_obj(
                     vec![
                         ("file", prop("string", "Relative path to Markdown file inside repository.")),
                         ("heading", prop("string", "Heading text to extract.")),
-                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
                     ],
                     &["file", "heading"],
                 ),
@@ -755,13 +766,13 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             },
             ToolSpec {
                 name: "atlas_cross_impact".to_string(),
-                description: "Computes cross-modal (code <-> SQL/Terraform/ADR/COBOL) and cross-repo blast radius with interface dispatch propagation.".to_string(),
+                description: "Call before changing a shared table, interface, or cross-language contract to see downstream blast radius across code, SQL, Terraform, COBOL, and docs.".to_string(),
                 input_schema: schema_obj(
                     vec![
-                        ("targets", prop("array", "Target node canonical IDs or labels.")),
+                        ("targets", prop_array_str("Target node canonical IDs or labels.")),
                         ("target", prop("string", "Single target node convenience alias.")),
                         ("max_hops", prop("integer", "Maximum traversal hops (default 3).")),
-                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
                     ],
                     &[],
                 ),
@@ -769,21 +780,21 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             },
             ToolSpec {
                 name: "atlas_diff_impact".to_string(),
-                description: "Local Git diff subsystem impact and God-Node growth audit (works offline on unpushed repos).".to_string(),
+                description: "Call before committing or reviewing a branch to see which subsystems, hubs, and cross-modal dependencies a local git diff or file list touches.".to_string(),
                 input_schema: schema_obj(
                     vec![
                         ("base_ref", prop("string", "Git base ref (default HEAD~1).")),
                         ("head_ref", prop("string", "Git head ref (default HEAD).")),
-                        ("files", prop("array", "Optional explicit changed relative file paths.")),
-                        ("project_dir", prop("string", "Optional repository path.")),
+                        ("files", prop_array_str("Optional explicit changed relative file paths.")),
+                        ("project_dir", prop("string", "Optional repository or worktree path.")),
                     ],
                     &[],
                 ),
-                annotations: read_only_ann("Local Git Diff Impact & God-Node Audit"),
+                annotations: read_only_ann("Local Git Diff Impact & Hub Audit"),
             },
             ToolSpec {
                 name: "atlas_global_query".to_string(),
-                description: "Queries the cross-repo global knowledge graph across linked repositories (same_type_as, cross_repo_calls).".to_string(),
+                description: "Call in multi-repo workspaces to search symbols and cross-repo links across all repositories in a built global graph.".to_string(),
                 input_schema: schema_obj(
                     vec![
                         ("query", prop("string", "Cross-repo concept or symbol query.")),
@@ -816,9 +827,9 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             },
             ToolSpec {
                 name: "atlas_graph_stats".to_string(),
-                description: "Returns graph statistics, modality breakdown, HEAD-move staleness status, and external tool ledger.".to_string(),
+                description: "Call to check graph size, language/kind breakdown, unresolved call count, and whether the graph is stale relative to git HEAD.".to_string(),
                 input_schema: schema_obj(
-                    vec![("project_dir", prop("string", "Optional repository path."))],
+                    vec![("project_dir", prop("string", "Optional repository or worktree path."))],
                     &[],
                 ),
                 annotations: read_only_ann("Atlas Graph Stats & Freshness"),
@@ -1552,5 +1563,40 @@ mod tests {
         .unwrap();
         assert!(stats_resp.contains("<stored-data>"));
         assert!(stats_resp.contains("mcp-test"));
+    }
+
+    #[test]
+    fn existing_read_tool_descriptions_say_when_to_call_and_arrays_have_items() {
+        let handler = AtlasMcpHandler::with_preloaded_graph(
+            std::env::temp_dir().join("atlas-mcp-schema-unit"),
+            AtlasGraph::new("schema-test"),
+        );
+        let tools = handler.tools();
+        for tool in &tools {
+            if tool.name == "atlas_pr_impact" || tool.name == "atlas_export" {
+                continue;
+            }
+            assert!(
+                tool.description.starts_with("Call "),
+                "tool {} description should explain when to call it: {}",
+                tool.name,
+                tool.description
+            );
+            if let Some(props) = tool
+                .input_schema
+                .get("properties")
+                .and_then(JsonValue::as_object)
+            {
+                for (pname, pschema) in props {
+                    if pschema.get("type").and_then(JsonValue::as_str) == Some("array") {
+                        assert!(
+                            pschema.get("items").is_some(),
+                            "tool {} array param `{pname}` must declare `items`",
+                            tool.name
+                        );
+                    }
+                }
+            }
+        }
     }
 }

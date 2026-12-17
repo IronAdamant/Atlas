@@ -192,6 +192,18 @@ pub fn ingest_layer0(root: &Path) -> Result<(Vec<ExtractedUnit>, HashSet<String>
     Ok((per_file.into_values().collect(), covered))
 }
 
+const MAX_LAYER0_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+fn is_layer0_definition_role(sym: &JsonValue) -> bool {
+    match sym.get("role").and_then(JsonValue::as_str) {
+        None => true,
+        Some(role) => matches!(
+            role.trim().to_ascii_lowercase().as_str(),
+            "" | "definition" | "def" | "decl" | "declaration"
+        ),
+    }
+}
+
 fn ingest_harness_dir(
     dir: &Path,
     tier: &str,
@@ -214,6 +226,12 @@ fn ingest_harness_dir(
             || fname == "staleness.json"
             || fname == "hotspots.json"
         {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > MAX_LAYER0_JSON_BYTES {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -392,6 +410,10 @@ fn ingest_json_document(
     // Shape B: flat `{ "symbols": [...], "imports": [...], "edges": [...] }`
     if let Some(syms) = val.get("symbols").and_then(JsonValue::as_array) {
         for s in syms {
+            // Reference/usage rows are not definitions and must never mark a file covered.
+            if !is_layer0_definition_role(s) {
+                continue;
+            }
             let rel = s
                 .get("file")
                 .or_else(|| s.get("path"))
@@ -489,6 +511,9 @@ fn add_layer0_symbol(
     sym: &JsonValue,
     tier: &str,
 ) -> Option<(String, String)> {
+    if !is_layer0_definition_role(sym) {
+        return None;
+    }
     let name = sym
         .get("name")
         .or_else(|| sym.get("symbol"))
