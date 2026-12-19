@@ -2,8 +2,7 @@
 //! per-project store keying, and 4 deterministic detached Git hooks
 //! (`post-commit`, `post-checkout`, `post-merge`, `post-rewrite`) + `.gitattributes` merge driver.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -713,46 +712,26 @@ struct SingleFlightLock {
 }
 
 impl SingleFlightLock {
-    fn open_exclusive_new(lock_path: &Path) -> std::io::Result<fs::File> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.share_mode(0x1);
-        }
-        opts.open(lock_path)
-    }
-
     fn try_acquire(lock_path: &Path) -> Result<Option<Self>, String> {
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create lock parent {}: {e}", parent.display()))?;
         }
-        match Self::open_exclusive_new(lock_path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "pid={}\nts_ms={}", std::process::id(), now_ms());
-                let _ = file.flush();
-                Ok(Some(Self {
-                    #[cfg(windows)]
-                    _file: Some(file),
-                    path: lock_path.to_path_buf(),
-                }))
-            }
+        match crate::build_jobs::create_lock_file_exclusive(lock_path) {
+            Ok(_file) => Ok(Some(Self {
+                #[cfg(windows)]
+                _file,
+                path: lock_path.to_path_buf(),
+            })),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if !crate::build_jobs::is_lock_file_active(lock_path, SINGLE_FLIGHT_STALE_SECS) {
                     let _ = fs::remove_file(lock_path);
-                    match Self::open_exclusive_new(lock_path) {
-                        Ok(mut file) => {
-                            let _ =
-                                writeln!(file, "pid={}\nts_ms={}", std::process::id(), now_ms());
-                            let _ = file.flush();
-                            Ok(Some(Self {
-                                #[cfg(windows)]
-                                _file: Some(file),
-                                path: lock_path.to_path_buf(),
-                            }))
-                        }
+                    match crate::build_jobs::create_lock_file_exclusive(lock_path) {
+                        Ok(_file) => Ok(Some(Self {
+                            #[cfg(windows)]
+                            _file,
+                            path: lock_path.to_path_buf(),
+                        })),
                         Err(_) => Ok(None),
                     }
                 } else {

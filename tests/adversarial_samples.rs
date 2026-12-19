@@ -1026,14 +1026,11 @@ fn adversarial_shrink_guard_refuses_truncated_real_corpus_without_force() {
     .expect("force=true save succeeds")
     .expect("dated pre-overwrite backup must be created");
     assert!(backup_path.exists());
-    let backup_raw = fs::read_to_string(&backup_path).expect("read backup json");
-    let backup_json = JsonValue::parse(&backup_raw).expect("valid backup json");
+    let backup_bytes = fs::read(&backup_path).expect("read backup bin");
+    let backup_graph = decode_atlas_bin(&backup_bytes).expect("valid backup atlas.bin");
     assert_eq!(
-        backup_json
-            .get("nodes")
-            .and_then(JsonValue::as_array)
-            .map(<[JsonValue]>::len),
-        Some(full_graph.node_count()),
+        backup_graph.node_count(),
+        full_graph.node_count(),
         "dated backup must preserve full prior graph before forced overwrite"
     );
 
