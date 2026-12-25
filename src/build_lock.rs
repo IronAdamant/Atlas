@@ -15,10 +15,6 @@ use crate::velum::os_tools::run_with_deadline;
 pub(crate) const BUILD_LOCK_STALE_SECS: u64 = 600;
 const BUILD_LOCK_FILE: &str = "build.lock";
 
-/// Grace period (seconds) on Unix before an empty 0-byte lockfile is treated as stale.
-#[cfg(not(windows))]
-const EMPTY_LOCK_GRACE_SECS: u64 = 2;
-
 fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
     let raw = fs::read_to_string(lock_path).ok()?;
     for line in raw.lines() {
@@ -118,14 +114,64 @@ pub(crate) fn is_lock_file_active(lock: &Path, stale_secs: u64) -> bool {
     match parse_lock_pid(lock) {
         Some(pid) => is_pid_alive(pid).unwrap_or(false),
         None => {
-            #[cfg(windows)]
-            {
-                false
+            // Windows already checked live share-mode lock ownership above; Unix creates
+            // lockfiles atomically with `pid=` populated via temp file + hard_link, so an
+            // empty or corrupt file without `pid=` is never a live lock.
+            false
+        }
+    }
+}
+
+/// Atomically creates `lock_path` with `pid=<id>\nts_ms=<ms>\n` populated, failing with
+/// `ErrorKind::AlreadyExists` if another owner already holds it.
+pub(crate) fn create_lock_file_exclusive(lock_path: &Path) -> std::io::Result<Option<fs::File>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true).share_mode(0x1);
+        let mut file = opts.open(lock_path)?;
+        let _ = writeln!(file, "pid={}\nts_ms={}", std::process::id(), now_ms());
+        let _ = file.flush();
+        Ok(Some(file))
+    }
+    #[cfg(not(windows))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = LOCK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = lock_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("atlas.lock");
+        let tmp_path =
+            lock_path.with_file_name(format!(".{base}.{}.{seq}.tmp", std::process::id()));
+        let mut tmp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let write_res = writeln!(tmp, "pid={}\nts_ms={}", std::process::id(), now_ms())
+            .and_then(|()| tmp.flush());
+        drop(tmp);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        let link_res = fs::hard_link(&tmp_path, lock_path);
+        let _ = fs::remove_file(&tmp_path);
+        match link_res {
+            Ok(()) => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(lock_path)?;
+                writeln!(file, "pid={}\nts_ms={}", std::process::id(), now_ms())?;
+                file.flush()?;
+                Ok(None)
             }
-            #[cfg(not(windows))]
-            {
-                meta.len() == 0 && age_secs < EMPTY_LOCK_GRACE_SECS
-            }
+            Err(err) => Err(err),
         }
     }
 }
@@ -144,17 +190,6 @@ pub(crate) struct BuildLockGuard {
 }
 
 impl BuildLockGuard {
-    fn open_exclusive_new(lock_path: &Path) -> std::io::Result<fs::File> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.share_mode(0x1);
-        }
-        opts.open(lock_path)
-    }
-
     pub(crate) fn try_acquire(store: &Path) -> Result<Option<Self>, String> {
         if let Some(parent) = store.parent() {
             crate::hooks::ensure_atlas_git_exclude(parent, store);
@@ -162,16 +197,12 @@ impl BuildLockGuard {
         fs::create_dir_all(store)
             .map_err(|e| format!("create store dir {}: {e}", store.display()))?;
         let lock_path = store.join(BUILD_LOCK_FILE);
-        match Self::open_exclusive_new(&lock_path) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "pid={}\nts_ms={}", std::process::id(), now_ms());
-                let _ = f.flush();
-                Ok(Some(Self {
-                    #[cfg(windows)]
-                    _file: Some(f),
-                    path: lock_path,
-                }))
-            }
+        match create_lock_file_exclusive(&lock_path) {
+            Ok(_file) => Ok(Some(Self {
+                #[cfg(windows)]
+                _file,
+                path: lock_path,
+            })),
             Err(e)
                 if e.kind() == std::io::ErrorKind::AlreadyExists
                     || (cfg!(windows)
@@ -180,16 +211,12 @@ impl BuildLockGuard {
             {
                 if !is_build_lock_active(store) {
                     let _ = fs::remove_file(&lock_path);
-                    match Self::open_exclusive_new(&lock_path) {
-                        Ok(mut f) => {
-                            let _ = writeln!(f, "pid={}\nts_ms={}", std::process::id(), now_ms());
-                            let _ = f.flush();
-                            Ok(Some(Self {
-                                #[cfg(windows)]
-                                _file: Some(f),
-                                path: lock_path,
-                            }))
-                        }
+                    match create_lock_file_exclusive(&lock_path) {
+                        Ok(_file) => Ok(Some(Self {
+                            #[cfg(windows)]
+                            _file,
+                            path: lock_path,
+                        })),
                         Err(_) => Ok(None),
                     }
                 } else {
