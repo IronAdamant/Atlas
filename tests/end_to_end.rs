@@ -401,11 +401,15 @@ fn atlas_build_and_first_read_background_build_match_wire_contract() {
     scratch.two_commit_repo();
     let repo = path_str(&scratch.repo());
 
-    // 1. `ready --json` before build reports `missing` with atlas_build fix and fix_shell.
+    // 1. `ready --json` before build reports `missing` + `health: UNINDEXED` with atlas_build fix and fix_shell.
     let ready_missing = scratch.atlas(&["ready", "--repo", &repo, "--json"]);
     assert_ok(&ready_missing, "ready missing");
     let rj = JsonValue::parse(&String::from_utf8_lossy(&ready_missing.stdout)).unwrap();
     assert_eq!(rj.get("state").and_then(JsonValue::as_str), Some("missing"));
+    assert_eq!(
+        rj.get("health").and_then(JsonValue::as_str),
+        Some("UNINDEXED")
+    );
     assert_eq!(rj.get("ready").and_then(JsonValue::as_bool), Some(false));
     assert!(rj
         .get("fix")
@@ -455,12 +459,13 @@ fn atlas_build_and_first_read_background_build_match_wire_contract() {
             >= 2
     );
 
-    // 4. First read call on read-write server starts background build and answers `started: ...`,
-    //    then `atlas_build` joins and finishes cleanly with full report.
+    // 4. First read call on read-write server with `wait_ms: 0` starts background build and
+    //    returns a NON-ERROR structured indexing payload (`velum::health::indexing_progress_json`),
+    //    never an MCP error; `atlas_build` joins and finishes cleanly; subsequent read answers.
     let rw_answers = scratch.mcp(
         &[],
         &[
-            ("atlas_god_nodes", obj(vec![])),
+            ("atlas_god_nodes", obj(vec![("wait_ms", JsonValue::Int(0))])),
             (
                 "atlas_build",
                 obj(vec![("wait_seconds", JsonValue::Int(30))]),
@@ -469,11 +474,28 @@ fn atlas_build_and_first_read_background_build_match_wire_contract() {
         ],
     );
     let (first_text, first_err) = answer_text(&rw_answers[0]);
-    assert!(first_err, "first read with no graph must be error-shaped");
     assert!(
-        first_text.starts_with("started: about ")
-            && first_text.contains("ask again with atlas_god_nodes."),
-        "unexpected first-read started message: {first_text}"
+        !first_err,
+        "cold-start indexing must NEVER return an MCP error: {first_text}"
+    );
+    // Either finished within 0ms or returned structured `status: "indexing"` progress JSON.
+    let first_json_str = first_text
+        .trim()
+        .strip_prefix("<stored-data>")
+        .and_then(|s| s.strip_suffix("</stored-data>"))
+        .unwrap_or(&first_text)
+        .trim();
+    let first_json = JsonValue::parse(first_json_str).expect("first read returns valid JSON");
+    let is_indexing = first_json.get("status").and_then(JsonValue::as_str) == Some("indexing")
+        && first_json.get("health").and_then(JsonValue::as_str) == Some("INDEXING")
+        && first_json
+            .get("job_id")
+            .and_then(JsonValue::as_str)
+            .is_some();
+    let is_already_ready = first_json.get("god_nodes").is_some();
+    assert!(
+        is_indexing || is_already_ready,
+        "unexpected cold-start first-read JSON: {first_text}"
     );
 
     let (build_text, build_err) = answer_text(&rw_answers[1]);
@@ -500,11 +522,12 @@ fn atlas_build_and_first_read_background_build_match_wire_contract() {
     assert!(!second_err, "read after build must succeed: {second_text}");
     assert!(second_text.contains("god_nodes"));
 
-    // 5. `ready --json` after build reports `ready`, `behind_commits: 0`, and commit SHA.
+    // 5. `ready --json` after build reports `ready`, `health: READY`, `behind_commits: 0`, and commit SHA.
     let ready_ok = scratch.atlas(&["ready", "--repo", &repo, "--json"]);
     assert_ok(&ready_ok, "ready after build");
     let rj2 = JsonValue::parse(&String::from_utf8_lossy(&ready_ok.stdout)).unwrap();
     assert_eq!(rj2.get("state").and_then(JsonValue::as_str), Some("ready"));
+    assert_eq!(rj2.get("health").and_then(JsonValue::as_str), Some("READY"));
     assert_eq!(
         rj2.get("behind_commits").and_then(JsonValue::as_i64),
         Some(0)

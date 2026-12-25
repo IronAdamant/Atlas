@@ -8,8 +8,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::git_exec::{global_excludes_file, run_git_readonly};
 use crate::velum::json::JsonValue;
-use crate::velum::os_tools::run_with_deadline;
 
 /// Default maximum size for text/code source files (2 MiB).
 pub const DEFAULT_MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
@@ -51,27 +51,6 @@ pub(crate) fn plain_path_string(path: &Path) -> String {
     raw.into_owned()
 }
 
-/// Minimal git environment variables forwarded to `run_with_deadline` so git honors
-/// user global excludes (`core.excludesFile`), `GIT_CONFIG_GLOBAL`, and explicit git overrides.
-pub(crate) fn git_env_vars() -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for key in [
-        "HOME",
-        "USERPROFILE",
-        "XDG_CONFIG_HOME",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_NOSYSTEM",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-    ] {
-        if let Ok(val) = std::env::var(key) {
-            out.push((key.to_string(), val));
-        }
-    }
-    out
-}
-
 /// Stage-1 blocked directory names (non-sensitive VCS/build/tool caches, lowercase).
 const BLOCKED_NON_SENSITIVE_DIRS: &[&str] = &[
     ".git",
@@ -98,7 +77,7 @@ const BLOCKED_NON_SENSITIVE_DIRS: &[&str] = &[
 ];
 
 /// Stage-1 blocked sensitive directory names (lowercase).
-const BLOCKED_SENSITIVE_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube"];
+const BLOCKED_SENSITIVE_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".sigillum"];
 
 /// Stage-2 blocked sensitive extensions (lowercase, without leading dot).
 const BLOCKED_SECRET_EXTS: &[&str] = &[
@@ -150,42 +129,23 @@ pub fn resolve_root_repo(path: &Path) -> PathBuf {
         path
     };
 
-    let has_git_env_override =
-        std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some();
-
-    if !has_git_env_override {
-        if let Some(root) = resolve_via_dot_git_walk(probe_dir) {
-            return root;
-        }
+    if let Some(root) = resolve_via_dot_git_walk(probe_dir) {
+        return root;
     }
 
     if let Some(root) = resolve_via_git_toplevel(probe_dir) {
         return root;
     }
 
-    if has_git_env_override {
-        if let Some(root) = resolve_via_dot_git_walk(probe_dir) {
-            return root;
-        }
-    }
-
     fs::canonicalize(probe_dir).unwrap_or_else(|_| probe_dir.to_path_buf())
 }
 
 fn resolve_via_git_toplevel(dir: &Path) -> Option<PathBuf> {
-    let dir_str = plain_path_string(dir);
-    let env_owned = git_env_vars();
-    let env_refs: Vec<(&str, &str)> = env_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let output = run_with_deadline(
-        "git",
-        &["-C", &dir_str, "rev-parse", "--show-toplevel"],
-        None,
+    let output = run_git_readonly(
+        dir,
+        &["rev-parse", "--show-toplevel"],
         Duration::from_secs(3),
         16 * 1024,
-        &env_refs,
     )
     .ok()?;
     if output.exit_code != 0 || output.timed_out {
@@ -252,19 +212,19 @@ fn is_secret_path(rel_path: &str) -> bool {
 }
 
 fn is_secret_dir_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+    let lower = crate::path_guards::normalize_ntfs_segment(name);
     BLOCKED_SENSITIVE_DIRS.contains(&lower.as_str())
         || lower.contains("secret")
         || lower.contains("credential")
 }
 
 fn is_blocked_dir_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
+    let lower = crate::path_guards::normalize_ntfs_segment(name);
     BLOCKED_NON_SENSITIVE_DIRS.contains(&lower.as_str()) || is_secret_dir_name(&lower)
 }
 
 fn is_sensitive_filename(filename: &str) -> bool {
-    let lower = filename.to_ascii_lowercase();
+    let lower = crate::path_guards::normalize_ntfs_segment(filename);
     if BLOCKED_EXACT_NAMES.contains(&lower.as_str()) {
         return true;
     }
@@ -508,7 +468,8 @@ impl Default for AtlasRcConfig {
 
 fn load_ignore_file(path: &Path, base_dir: &str, rules: &mut Vec<IgnoreRule>) {
     if let Ok(content) = fs::read_to_string(path) {
-        for line in content.lines() {
+        let clean = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+        for line in clean.lines() {
             if let Some(rule) = IgnoreRule::parse(base_dir, line) {
                 rules.push(rule);
             }
@@ -516,13 +477,16 @@ fn load_ignore_file(path: &Path, base_dir: &str, rules: &mut Vec<IgnoreRule>) {
     }
 }
 
+/// Hard ceiling for `.atlasrc` `max_file_bytes` overrides (cannot exceed 2 MiB default limit).
+pub const HARD_MAX_TEXT_BYTES: u64 = DEFAULT_MAX_TEXT_BYTES;
+
 fn load_atlasrc(root: &Path) -> AtlasRcConfig {
     let mut cfg = AtlasRcConfig::default();
     let rc_path = root.join(".atlasrc");
     let Ok(raw) = fs::read_to_string(&rc_path) else {
         return cfg;
     };
-    let trimmed = raw.trim();
+    let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw).trim();
     if trimmed.starts_with('{') {
         if let Ok(val) = JsonValue::parse(trimmed) {
             if let Some(arr) = val.get("ignore").and_then(JsonValue::as_array) {
@@ -536,7 +500,7 @@ fn load_atlasrc(root: &Path) -> AtlasRcConfig {
             }
             if let Some(max_b) = val.get("max_file_bytes").and_then(JsonValue::as_u64) {
                 if max_b > 0 {
-                    cfg.max_text_bytes = max_b;
+                    cfg.max_text_bytes = max_b.min(HARD_MAX_TEXT_BYTES);
                 }
             }
             if let Some(max_f) = val.get("max_files").and_then(JsonValue::as_u64) {
@@ -560,7 +524,7 @@ fn load_atlasrc(root: &Path) -> AtlasRcConfig {
                 "max_file_bytes" => {
                     if let Ok(n) = val.parse::<u64>() {
                         if n > 0 {
-                            cfg.max_text_bytes = n;
+                            cfg.max_text_bytes = n.min(HARD_MAX_TEXT_BYTES);
                         }
                     }
                     continue;
@@ -597,6 +561,48 @@ fn is_ignored(rules: &[IgnoreRule], rel_path: &str, is_dir: bool) -> bool {
         }
     }
     ignored
+}
+
+/// Returns `true` if `rel_path` (under `root`) is excluded by `.gitignore`, `.git/info/exclude`,
+/// `.atlasignore`, or `.atlasrc` ignore rules.
+pub(crate) fn is_path_ignored(root: &Path, rel_path: &str) -> bool {
+    let norm = rel_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    if norm.is_empty() {
+        return false;
+    }
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let rc = load_atlasrc(&canon_root);
+    let mut rules = rc.ignore_rules;
+    if let Some(global_ex) = global_excludes_file() {
+        load_ignore_file(&global_ex, "", &mut rules);
+    }
+    load_ignore_file(&canon_root.join(".git/info/exclude"), "", &mut rules);
+    load_ignore_file(&canon_root.join(".gitignore"), "", &mut rules);
+    load_ignore_file(&canon_root.join(".atlasignore"), "", &mut rules);
+    if is_ignored(&rules, &norm, false) {
+        return true;
+    }
+    if let Some((dir, _)) = norm.rsplit_once('/') {
+        if is_ignored(&rules, dir, true) {
+            return true;
+        }
+    }
+    if resolve_via_dot_git_walk(&canon_root).is_some() {
+        if let Ok(out) = run_git_readonly(
+            &canon_root,
+            &["check-ignore", "-q", "--", &norm],
+            Duration::from_secs(2),
+            4096,
+        ) {
+            if out.exit_code == 0 && !out.timed_out {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,31 +688,19 @@ pub fn detect_corpus_report(root: &Path, max_files: usize) -> Result<DetectionRe
 }
 
 fn git_list_corpus_paths(canon_root: &Path) -> Option<Vec<String>> {
-    // Only spawn git if `canon_root` is inside a git checkout/worktree or GIT_DIR is set.
-    if std::env::var_os("GIT_DIR").is_none() && resolve_via_dot_git_walk(canon_root).is_none() {
-        return None;
-    }
-    let root_str = plain_path_string(canon_root);
-    let env_owned = git_env_vars();
-    let env_refs: Vec<(&str, &str)> = env_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let out = run_with_deadline(
-        "git",
+    // Only spawn git if `canon_root` is inside a git checkout/worktree.
+    resolve_via_dot_git_walk(canon_root)?;
+    let out = run_git_readonly(
+        canon_root,
         &[
-            "-C",
-            &root_str,
             "ls-files",
             "-z",
             "--cached",
             "--others",
             "--exclude-standard",
         ],
-        None,
         Duration::from_secs(30),
         32 * 1024 * 1024,
-        &env_refs,
     )
     .ok()?;
     if out.exit_code != 0 || out.timed_out {
@@ -812,6 +806,9 @@ fn detect_corpus_inner(
     // `.git/info/exclude`, and global `core.excludesFile` are all honored automatically.
     if let Some(git_paths) = git_list_corpus_paths(&canon_root) {
         let mut base_rules = rc.ignore_rules;
+        if let Some(global_ex) = global_excludes_file() {
+            load_ignore_file(&global_ex, "", &mut base_rules);
+        }
         load_ignore_file(&canon_root.join(".atlasignore"), "", &mut base_rules);
         let mut sub_ignore_cache: HashMap<String, Vec<IgnoreRule>> = HashMap::new();
         let mut wt_cache: HashMap<String, bool> = HashMap::new();

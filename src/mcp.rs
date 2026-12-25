@@ -5,17 +5,14 @@
 //! (`ATLAS_MEM_HARNESS_MODE=1` default-on), an 8-project LRU graph cache with linked-worktree
 //! root resolution, and automatic `<stored-data>` fencing on all read outputs.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::fs;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use crate::analytics::{find_surprising_connections, generate_questions};
 use crate::build_jobs::{
-    estimate_answer, estimate_build, format_duration_human, is_build_lock_active,
-    last_build_duration_ms, read_build_state, BuildCoordinator, StartOutcome,
+    estimate_answer, estimate_build, read_build_state, BuildCoordinator, ReadBuildWaitOutcome,
     CHEAP_REBUILD_THRESHOLD_MS, DEFAULT_BUILD_WAIT_SECS, MAX_BUILD_WAIT_SECS,
 };
 use crate::cli::run_export_format;
@@ -24,15 +21,30 @@ use crate::export_report::render_graph_report;
 use crate::extract_structured::get_section;
 use crate::global::{default_global_graph_paths, global_query, load_global_graph};
 use crate::hooks::{
-    check_behind_head, check_staleness, load_existing_graph, resolve_atlas_dir, BehindHeadInfo,
-    ATLAS_BIN_NAME, ATLAS_JSON_NAME,
+    check_behind_head, check_staleness, resolve_atlas_dir, BehindHeadInfo, ATLAS_BIN_NAME,
+    ATLAS_JSON_NAME,
 };
 use crate::impact::{
-    diff_impact, diff_impact_between, diff_impact_for_files, resolve_commit_range, try_cross_impact,
+    diff_impact, diff_impact_between_filtered, diff_impact_for_files_filtered,
+    resolve_commit_range, try_cross_impact_filtered,
 };
-use crate::query::{explain_concept, query_subgraph, shortest_path};
+use crate::mcp_safety::{
+    defang_json_stored_data, defang_json_value, defang_prompt_sentinels, fence_json_resource,
+    fence_markdown_output, parse_mcp_opt_u64, parse_mcp_opt_usize, parse_mcp_u64, parse_mcp_usize,
+    pretrim_json_strings_for_budget, sync_and_prune_truncated_json,
+};
+use crate::path_guards::validate_confined_out_dir;
+use crate::project_root::{
+    extract_mcp_allow_home, extract_mcp_optional_root, extract_mcp_raw_root,
+    resolve_mcp_project_root, resolve_project_root,
+};
+use crate::query::{explain_concept_filtered, query_subgraph_indexed, shortest_path};
+use crate::rust_precision::RustFilter;
 use crate::types::AtlasGraph;
-use crate::velum::fence::fence_stored_data;
+use crate::velum::compact::{
+    shape_json_object, shape_text, CompactConfig, DEFAULT_MAX_BYTES as COMPACT_DEFAULT_BYTES,
+};
+use crate::velum::health::{indexing_progress_json, HealthState};
 use crate::velum::http::{AuthLevel, HttpRequest, HttpResponse, HttpServer, ServerConfig};
 use crate::velum::json::JsonValue;
 use crate::velum::mcp::{
@@ -40,6 +52,8 @@ use crate::velum::mcp::{
     ToolAnnotations, ToolResult, ToolSpec,
 };
 use crate::velum::privacy::{redact, PrivacyMode};
+use crate::warm::{DEFAULT_WAIT_MS, MAX_READ_WAIT_MS};
+use crate::warm_cache::{CachedSnapshot, SnapshotKey, WarmGraphCache};
 
 /// Maximum number of project graphs retained in the multi-project LRU cache.
 pub const MAX_CACHED_PROJECTS: usize = 8;
@@ -119,102 +133,11 @@ pub fn validate_zero_overlap(tools: &[ToolSpec]) -> Result<(), String> {
     Ok(())
 }
 
-struct CachedGraphEntry {
-    root: PathBuf,
-    atlas_dir: PathBuf,
-    mtime: Option<SystemTime>,
-    preloaded: bool,
-    graph: Arc<AtlasGraph>,
-}
-
-struct LruGraphCache {
-    capacity: usize,
-    entries: VecDeque<CachedGraphEntry>,
-}
-
-impl LruGraphCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            entries: VecDeque::with_capacity(capacity.max(1)),
-        }
-    }
-
-    fn artifact_mtime(atlas_dir: &Path) -> Option<SystemTime> {
-        let bin = atlas_dir.join(ATLAS_BIN_NAME);
-        if let Ok(m) = fs::metadata(&bin) {
-            return m.modified().ok();
-        }
-        let json = atlas_dir.join(ATLAS_JSON_NAME);
-        fs::metadata(&json).ok().and_then(|m| m.modified().ok())
-    }
-
-    fn get_or_load(&mut self, canonical_root: &Path) -> Result<Arc<AtlasGraph>, String> {
-        let atlas_dir = resolve_atlas_dir(canonical_root);
-        let cur_mtime = Self::artifact_mtime(&atlas_dir);
-
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.root == canonical_root && e.atlas_dir == atlas_dir)
-        {
-            let valid = (self.entries[pos].mtime == cur_mtime && cur_mtime.is_some())
-                || (self.entries[pos].preloaded && cur_mtime.is_none());
-            if valid {
-                let entry = self.entries.remove(pos).unwrap();
-                let arc = Arc::clone(&entry.graph);
-                self.entries.push_back(entry);
-                return Ok(arc);
-            }
-            self.entries.remove(pos);
-        }
-
-        let loaded = load_existing_graph(&atlas_dir)?;
-        let arc = Arc::new(loaded);
-        if self.entries.len() >= self.capacity {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(CachedGraphEntry {
-            root: canonical_root.to_path_buf(),
-            atlas_dir,
-            mtime: cur_mtime,
-            preloaded: false,
-            graph: Arc::clone(&arc),
-        });
-        Ok(arc)
-    }
-
-    fn insert_preloaded(&mut self, canonical_root: PathBuf, graph: AtlasGraph) {
-        let atlas_dir = resolve_atlas_dir(&canonical_root);
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.root == canonical_root && e.atlas_dir == atlas_dir)
-        {
-            self.entries.remove(pos);
-        }
-        if self.entries.len() >= self.capacity {
-            self.entries.pop_front();
-        }
-        let mtime = Self::artifact_mtime(&atlas_dir);
-        self.entries.push_back(CachedGraphEntry {
-            root: canonical_root,
-            atlas_dir,
-            mtime,
-            preloaded: true,
-            graph: Arc::new(graph),
-        });
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
 /// Pure-std MCP handler for Atlas.
 pub struct AtlasMcpHandler {
     default_root: PathBuf,
-    cache: Mutex<LruGraphCache>,
+    allow_home_root: bool,
+    cache: Mutex<WarmGraphCache>,
     builds: BuildCoordinator,
     mem_harness_mode: bool,
     read_only: bool,
@@ -223,15 +146,21 @@ pub struct AtlasMcpHandler {
 impl AtlasMcpHandler {
     /// Creates a read-write [`AtlasMcpHandler`] rooted at `default_root`.
     pub fn new(default_root: PathBuf) -> Self {
-        Self::new_with_access(default_root, Access::ReadWrite)
+        Self::new_with_options(default_root, Access::ReadWrite, false)
     }
 
     /// Creates an [`AtlasMcpHandler`] rooted at `default_root` with explicit read-only / read-write mode.
     pub fn new_with_access(default_root: PathBuf, access: Access) -> Self {
-        let resolved = resolve_root_repo(&default_root);
+        Self::new_with_options(default_root, access, false)
+    }
+
+    /// Creates an [`AtlasMcpHandler`] with explicit access policy and `allow_home_root` override.
+    pub fn new_with_options(default_root: PathBuf, access: Access, allow_home_root: bool) -> Self {
+        let resolved = resolve_project_root(&default_root, allow_home_root).unwrap_or(default_root);
         Self {
             default_root: resolved,
-            cache: Mutex::new(LruGraphCache::new(MAX_CACHED_PROJECTS)),
+            allow_home_root,
+            cache: Mutex::new(WarmGraphCache::new(MAX_CACHED_PROJECTS)),
             builds: BuildCoordinator::new(),
             mem_harness_mode: is_mem_harness_mode(),
             read_only: access == Access::ReadOnly,
@@ -241,7 +170,8 @@ impl AtlasMcpHandler {
     /// Creates a handler with an in-memory preloaded graph (handy for tests and embedded use).
     pub fn with_preloaded_graph(root: PathBuf, graph: AtlasGraph) -> Self {
         let handler = Self::new(root.clone());
-        let resolved = resolve_root_repo(&root);
+        let resolved =
+            resolve_project_root(&root, false).unwrap_or_else(|_| resolve_root_repo(&root));
         if let Ok(mut guard) = handler.cache.lock() {
             guard.insert_preloaded(resolved, graph);
         }
@@ -253,21 +183,20 @@ impl AtlasMcpHandler {
         self.cache.lock().map(|c| c.len()).unwrap_or(0)
     }
 
-    fn resolve_project(&self, args: &JsonValue) -> PathBuf {
-        match args.get("project_dir").and_then(JsonValue::as_str) {
-            Some(p) if !p.trim().is_empty() => resolve_root_repo(Path::new(p.trim())),
-            _ => self.default_root.clone(),
-        }
+    /// Returns `(hits, misses)` for the `(path, mtime, len)` warm graph cache.
+    pub fn warm_cache_stats(&self) -> (u64, u64) {
+        self.cache.lock().map(|c| c.stats()).unwrap_or((0, 0))
+    }
+
+    fn resolve_project(&self, args: &JsonValue) -> Result<PathBuf, String> {
+        resolve_mcp_project_root(args, &self.default_root, self.allow_home_root)
     }
 
     fn raw_project_path(&self, args: &JsonValue) -> PathBuf {
-        match args.get("project_dir").and_then(JsonValue::as_str) {
-            Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
-            _ => self.default_root.clone(),
-        }
+        extract_mcp_raw_root(args, &self.default_root)
     }
 
-    fn load_graph_for_root(&self, canonical_root: &Path) -> Result<Arc<AtlasGraph>, String> {
+    fn load_snapshot_for_root(&self, canonical_root: &Path) -> Result<Arc<CachedSnapshot>, String> {
         let mut cache = self
             .cache
             .lock()
@@ -275,40 +204,80 @@ impl AtlasMcpHandler {
         cache.get_or_load(canonical_root)
     }
 
-    /// Loads the graph for `root`, refreshing inline if behind HEAD and cheap, or starting
-    /// a background build when no graph exists (unless read-only).
-    fn load_graph_for_tool(
+    fn invalidate_cached_root(&self, canonical_root: &Path) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.invalidate(canonical_root);
+        }
+    }
+
+    fn load_graph_for_root(&self, canonical_root: &Path) -> Result<Arc<AtlasGraph>, String> {
+        self.load_snapshot_for_root(canonical_root)
+            .map(|s| Arc::clone(&s.graph))
+    }
+
+    fn extract_wait_ms(args: &JsonValue) -> Result<u64, String> {
+        Ok(parse_mcp_u64(args, "wait_ms", DEFAULT_WAIT_MS)?.min(MAX_READ_WAIT_MS))
+    }
+
+    fn extract_verbose(args: &JsonValue) -> bool {
+        args.get("verbose")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Loads the cached `(graph, search_index)` snapshot for `root`, refreshing inline if behind
+    /// HEAD and cheap, or waiting up to `wait_ms` on a cold-start background build.
+    ///
+    /// Fails closed when an existing `atlas.bin`/`graph.json` artifact is corrupt/truncated
+    /// (`AT-P2-6`) instead of silently overwriting it. If a cold-start build exceeds `wait_ms`,
+    /// returns a structured non-error `velum::health::indexing_progress_json` payload.
+    fn load_snapshot_for_tool(
         &self,
         root: &Path,
-        tool_name: &str,
-    ) -> Result<(Arc<AtlasGraph>, Option<BehindHeadInfo>), ToolResult> {
+        wait_ms: u64,
+    ) -> Result<(Arc<CachedSnapshot>, Option<BehindHeadInfo>), ToolResult> {
         let store = resolve_atlas_dir(root);
-        if let Ok(graph) = self.load_graph_for_root(root) {
-            let behind = check_behind_head(root, &graph);
-            if let Some(info) = behind {
-                let on_disk =
-                    store.join(ATLAS_BIN_NAME).exists() || store.join(ATLAS_JSON_NAME).exists();
-                let cheap = !self.read_only
-                    && on_disk
-                    && last_build_duration_ms(&store)
-                        .map(|ms| ms <= CHEAP_REBUILD_THRESHOLD_MS)
-                        .unwrap_or_else(|| graph.node_count() <= 2_500);
-                if cheap {
-                    if let Ok(Some(_)) = self.builds.try_inline_rebuild(root, &store) {
-                        if let Ok(fresh) = self.load_graph_for_root(root) {
-                            let still_behind = check_behind_head(root, &fresh);
-                            return Ok((fresh, still_behind));
+        let plain_root = plain_path_string(root);
+        let plain_store = plain_path_string(&store);
+        match self.load_snapshot_for_root(root) {
+            Ok(snap) => {
+                let behind = check_behind_head(root, &snap.graph);
+                if let Some(info) = behind {
+                    let on_disk =
+                        store.join(ATLAS_BIN_NAME).exists() || store.join(ATLAS_JSON_NAME).exists();
+                    let cheap = !self.read_only
+                        && on_disk
+                        && wait_ms > 0
+                        && crate::build_jobs::last_build_duration_ms(&store)
+                            .map(|ms| ms <= CHEAP_REBUILD_THRESHOLD_MS)
+                            .unwrap_or_else(|| snap.graph.node_count() <= 2_500);
+                    if cheap {
+                        if let Ok(Some(_)) = self.builds.try_inline_rebuild(root, &store) {
+                            self.invalidate_cached_root(root);
+                            if let Ok(fresh) = self.load_snapshot_for_root(root) {
+                                let still_behind = check_behind_head(root, &fresh.graph);
+                                return Ok((fresh, still_behind));
+                            }
                         }
                     }
+                    return Ok((snap, Some(info)));
                 }
-                return Ok((graph, Some(info)));
+                return Ok((snap, None));
             }
-            return Ok((graph, None));
+            Err(load_err) => {
+                // Fail closed if an artifact exists on disk but failed decode/CRC/IO validation!
+                if SnapshotKey::probe(&store).is_some() {
+                    return Err(ToolResult::err(
+                        ErrorClass::Internal,
+                        format!(
+                            "ERROR: corrupt graph store in {plain_store} ({load_err}); refusing to overwrite without force: true (call atlas_build with force: true or run `atlas build --force`)"
+                        ),
+                    ));
+                }
+            }
         }
 
         // No graph exists yet for this project.
-        let plain_root = plain_path_string(root);
-        let plain_store = plain_path_string(&store);
         if self.read_only {
             return Err(ToolResult::err(
                 ErrorClass::NotFound,
@@ -318,21 +287,8 @@ impl AtlasMcpHandler {
             ));
         }
 
-        // Check whether a build is already running or the previous build failed.
+        // If the previous build failed and no build is running, surface the failure honestly.
         if let Some(st) = read_build_state(&store) {
-            if st.state == "running" {
-                let elapsed = st.elapsed_seconds();
-                let remaining = st.estimate.seconds.saturating_sub(elapsed).max(1);
-                return Err(ToolResult {
-                    text: format!(
-                        "still building: about {} more ({} s so far); ask again with {tool_name}.",
-                        format_duration_human(remaining),
-                        elapsed
-                    ),
-                    is_error: true,
-                    fence_stored_data: false,
-                });
-            }
             if st.state == "failed" {
                 let err_line = st.error.as_deref().unwrap_or("unknown build error");
                 return Err(ToolResult::err(
@@ -342,14 +298,6 @@ impl AtlasMcpHandler {
                     ),
                 ));
             }
-        } else if is_build_lock_active(&store) {
-            return Err(ToolResult {
-                text: format!(
-                    "still building: about 10 s more (0 s so far); ask again with {tool_name}."
-                ),
-                is_error: true,
-                fence_stored_data: false,
-            });
         }
 
         let est = match estimate_build(root, 10_000) {
@@ -357,38 +305,31 @@ impl AtlasMcpHandler {
             Err(e) => return Err(ToolResult::err(ErrorClass::InvalidParams, e)),
         };
 
-        match self.builds.start_background(root, &store, est.clone(), false) {
-            Ok(StartOutcome::Started) => Err(ToolResult {
-                text: format!(
-                    "started: about {}; ask again with {tool_name}. Estimated {} files, ~{} MB memory, ~{} MB disk.",
-                    format_duration_human(est.seconds),
-                    est.files,
-                    est.memory_mb,
-                    est.disk_mb
-                ),
-                is_error: true,
-                fence_stored_data: false,
-            }),
-            Ok(StartOutcome::AlreadyRunning {
-                elapsed_seconds,
-                estimate,
-            }) => {
-                let remaining = estimate.seconds.saturating_sub(elapsed_seconds).max(1);
-                Err(ToolResult {
-                    text: format!(
-                        "still building: about {} more ({} s so far); ask again with {tool_name}.",
-                        format_duration_human(remaining),
-                        elapsed_seconds
-                    ),
-                    is_error: true,
-                    fence_stored_data: false,
-                })
+        match self
+            .builds
+            .wait_for_read_ms(root, &store, est, wait_ms, false)
+        {
+            ReadBuildWaitOutcome::Completed => {
+                self.invalidate_cached_root(root);
+                match self.load_snapshot_for_root(root) {
+                    Ok(snap) => Ok((snap, None)),
+                    Err(e) => Err(ToolResult::err(ErrorClass::Internal, e)),
+                }
             }
-            Err(e) => Err(ToolResult::err(ErrorClass::Internal, e)),
+            ReadBuildWaitOutcome::StillIndexing { job_id, progress } => {
+                let payload = indexing_progress_json("atlas", &job_id, &progress);
+                Err(ToolResult::ok(payload.to_json_string()))
+            }
+            ReadBuildWaitOutcome::Failed(err) => Err(ToolResult::err(ErrorClass::Internal, err)),
         }
     }
 
-    fn finish_read_json(mut val: JsonValue, behind: Option<BehindHeadInfo>) -> ToolResult {
+    fn finish_read_json(
+        mut val: JsonValue,
+        behind: Option<BehindHeadInfo>,
+        verbose: bool,
+        budget: Option<usize>,
+    ) -> ToolResult {
         if let Some(info) = behind {
             val.set_key(
                 "behind_commits",
@@ -400,12 +341,47 @@ impl AtlasMcpHandler {
             val.set_key("analysed_at", JsonValue::Str(info.analysed_at));
             val.set_key("analysed_commit", JsonValue::Str(info.analysed_commit));
         }
-        ToolResult::ok_fenced(val.to_json_string())
+        defang_json_value(&mut val);
+        let cfg = if verbose {
+            CompactConfig::verbose()
+        } else {
+            CompactConfig::compact(budget.unwrap_or(COMPACT_DEFAULT_BYTES))
+        };
+        let pretrimmed = !cfg.verbose && pretrim_json_strings_for_budget(&mut val, cfg.max_bytes);
+        let mut shaped = shape_json_object(val, &cfg);
+        if pretrimmed && !shaped.truncated {
+            shaped.value.set_key("truncated", JsonValue::Bool(true));
+            shaped.value.set_key("truncated_count", JsonValue::Int(1));
+            shaped
+                .value
+                .set_key("verbose_hint", JsonValue::Str(cfg.verbose_hint.clone()));
+            let marked = shaped.value.to_json_string();
+            if marked.len() <= cfg.max_bytes {
+                shaped.serialized = marked;
+                shaped.truncated = true;
+            } else {
+                shaped = shape_json_object(shaped.value, &cfg);
+            }
+        }
+        if shaped.truncated {
+            sync_and_prune_truncated_json(&mut shaped.value);
+            let synced = shaped.value.to_json_string();
+            if cfg.verbose || synced.len() <= cfg.max_bytes {
+                shaped.serialized = synced;
+            }
+        }
+        let safe_json = defang_json_stored_data(&shaped.serialized);
+        ToolResult::ok_fenced(safe_json)
     }
 
     fn stats_json(&self, root: &Path, graph: &AtlasGraph) -> JsonValue {
         let bin_path = resolve_atlas_dir(root).join(ATLAS_BIN_NAME);
         let staleness = check_staleness(root, &bin_path);
+        let health = if graph.node_count() == 0 {
+            HealthState::ReadyEmpty
+        } else {
+            HealthState::Ready
+        };
         let god_count = graph.nodes.iter().filter(|n| n.is_god_node).count();
         let mut by_lang: BTreeMap<String, i64> = BTreeMap::new();
         let mut by_kind: BTreeMap<String, i64> = BTreeMap::new();
@@ -415,6 +391,7 @@ impl AtlasMcpHandler {
         }
         let ledger = JsonValue::Array(graph.tool_ledger.iter().map(|e| e.to_json()).collect());
         JsonValue::object(vec![
+            ("health", JsonValue::Str(health.as_str().to_string())),
             ("repo_name", JsonValue::Str(graph.repo_name.clone())),
             ("root_repo", JsonValue::Str(plain_path_string(root))),
             (
@@ -599,6 +576,81 @@ fn prop_array_str(desc: &str) -> JsonValue {
     ])
 }
 
+fn with_common_props(
+    mut props: Vec<(&'static str, JsonValue)>,
+    include_wait: bool,
+    include_rust_filters: bool,
+) -> Vec<(&'static str, JsonValue)> {
+    props.push((
+        "project_root",
+        prop(
+            "string",
+            "Optional git repository or project root (preferred; refuses $HOME unless allow_home_root is true).",
+        ),
+    ));
+    props.push((
+        "allow_home_root",
+        prop(
+            "boolean",
+            "Explicit override allowing $HOME or a filesystem root as project_root (default false).",
+        ),
+    ));
+    props.push((
+        "verbose",
+        prop(
+            "boolean",
+            "If true, return full unclipped output instead of compact <=2KB default.",
+        ),
+    ));
+    if include_wait {
+        props.push((
+            "wait_ms",
+            prop(
+                "integer",
+                "Bounded synchronous wait in ms for cold-start/incremental indexing (default 5000).",
+            ),
+        ));
+    }
+    if include_rust_filters {
+        props.push((
+            "include_tests",
+            prop(
+                "boolean",
+                "Include #[cfg(test)] items/callers (default true; set false to exclude tests).",
+            ),
+        ));
+        props.push((
+            "exclude_tests",
+            prop(
+                "boolean",
+                "Exclude #[cfg(test)] items/callers (default false).",
+            ),
+        ));
+        props.push((
+            "target_os",
+            prop(
+                "string",
+                "Optional target OS filter (windows|unix|linux|macos) matching Rust #[cfg(...)] gates.",
+            ),
+        ));
+        props.push((
+            "cfg_gate",
+            prop(
+                "string",
+                "Optional exact Rust #[cfg(...)] gate filter (e.g. windows, not(windows), unix).",
+            ),
+        ));
+        props.push((
+            "decl_kind",
+            prop(
+                "string",
+                "Optional Rust declaration kind filter (definition|inherent_impl|trait_impl|trait_method).",
+            ),
+        ));
+    }
+    props
+}
+
 fn read_only_ann(title: &str) -> ToolAnnotations {
     ToolAnnotations {
         title: title.to_string(),
@@ -627,12 +679,16 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_build".to_string(),
                 description: "Call when no Atlas graph exists yet, when a build is running and you want to wait for it, or when you want to refresh the graph or estimate build cost (files, time, memory, disk) before starting.".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("project_dir", prop("string", "Optional checkout or worktree directory (default: server's project).")),
-                        ("wait_seconds", prop("integer", "Seconds to wait for the build to finish before returning running status (default 20, max 600).")),
-                        ("estimate_only", prop("boolean", "If true, return cost estimate without starting a build.")),
-                        ("force", prop("boolean", "If true, save even when the new graph is much smaller than the previous one.")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("project_dir", prop("string", "Optional checkout or worktree directory alias for project_root.")),
+                            ("wait_seconds", prop("integer", "Seconds to wait for the build to finish before returning running status (default 20, max 600).")),
+                            ("estimate_only", prop("boolean", "If true, return cost estimate without starting a build.")),
+                            ("force", prop("boolean", "If true, save even when the new graph is much smaller than the previous one.")),
+                        ],
+                        false,
+                        false,
+                    ),
                     &[],
                 ),
                 annotations: ToolAnnotations {
@@ -647,13 +703,17 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_query_subgraph".to_string(),
                 description: "Call when exploring how a feature, module, or concept connects across files and languages. Returns a compact subgraph of matching symbols and edges within max_chars.".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("query", prop("string", "Search terms, symbol name, or file name to explore.")),
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                        ("max_nodes", prop("integer", "Maximum nodes in returned subgraph (default 24).")),
-                        ("max_chars", prop("integer", "Maximum compact JSON character budget (default 12000).")),
-                        ("fuzzy", prop("boolean", "Allow typo fallback when exact terms do not match (default true).")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("query", prop("string", "Search terms, symbol name, or file name to explore.")),
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                            ("max_nodes", prop("integer", "Maximum nodes in returned subgraph (default 24).")),
+                            ("max_chars", prop("integer", "Maximum compact JSON character budget (default 2048 compact, 12000 verbose).")),
+                            ("fuzzy", prop("boolean", "Allow typo fallback when exact terms do not match (default true).")),
+                        ],
+                        true,
+                        true,
+                    ),
                     &["query"],
                 ),
                 annotations: read_only_ann("Query Architectural Subgraph"),
@@ -662,12 +722,16 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_shortest_path".to_string(),
                 description: "Call when tracing how two symbols, tables, or components connect through the graph. Returns the strongest short path and each hop's relation.".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("source", prop("string", "Starting symbol name or canonical ID.")),
-                        ("target", prop("string", "Destination symbol name or canonical ID.")),
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                        ("max_depth", prop("integer", "Maximum hop depth (default 6).")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("source", prop("string", "Starting symbol name or canonical ID.")),
+                            ("target", prop("string", "Destination symbol name or canonical ID.")),
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                            ("max_depth", prop("integer", "Maximum hop depth (default 6).")),
+                        ],
+                        true,
+                        false,
+                    ),
                     &["source", "target"],
                 ),
                 annotations: read_only_ann("Shortest Architectural Path"),
@@ -676,11 +740,15 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_explain_concept".to_string(),
                 description: "Call when you need a single symbol's role, community, callers/callees, and links to SQL, infrastructure, or docs. Returns found:false when no symbol matches.".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("query", prop("string", "Symbol name or canonical ID to explain.")),
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                        ("attached_memories", prop_array_str("Optional note strings to attach to the explanation.")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("query", prop("string", "Symbol name or canonical ID to explain.")),
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                            ("attached_memories", prop_array_str("Optional note strings to attach to the explanation.")),
+                        ],
+                        true,
+                        true,
+                    ),
                     &["query"],
                 ),
                 annotations: read_only_ann("Explain Architectural Concept"),
@@ -689,11 +757,15 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_communities".to_string(),
                 description: "Call first to see the repository's high-level subsystem map before reading files. Lists clustered subsystems with distinct labels, member counts, and optional member drill-down.".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                        ("community_id", prop("integer", "Optional community ID to list its member symbols.")),
-                        ("limit", prop("integer", "Maximum communities to return (default 50).")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                            ("community_id", prop("integer", "Optional community ID to list its member symbols.")),
+                            ("limit", prop("integer", "Maximum communities to return (default 50).")),
+                        ],
+                        true,
+                        false,
+                    ),
                     &[],
                 ),
                 annotations: read_only_ann("List Subsystems"),
@@ -702,10 +774,14 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_god_nodes".to_string(),
                 description: "Call to find the highest-coupling hubs and core bottlenecks before refactoring. Lists top code and file hubs ranked by degree, centrality, and cross-subsystem links.".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                        ("limit", prop("integer", "Maximum hubs to return (default 20).")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                            ("limit", prop("integer", "Maximum hubs to return (default 20).")),
+                        ],
+                        true,
+                        false,
+                    ),
                     &[],
                 ),
                 annotations: read_only_ann("List High-Coupling Hubs"),
@@ -714,10 +790,14 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_surprises".to_string(),
                 description: "Call during architecture review to surface unexpected cross-subsystem or cross-modal links (code to SQL, Terraform, COBOL, or ADRs).".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                        ("limit", prop("integer", "Maximum surprising links (default 20).")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                            ("limit", prop("integer", "Maximum surprising links (default 20).")),
+                        ],
+                        true,
+                        false,
+                    ),
                     &[],
                 ),
                 annotations: read_only_ann("Surprising Connections"),
@@ -726,10 +806,14 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_questions".to_string(),
                 description: "Call when starting an unfamiliar repo audit to get concrete architectural questions about high-coupling hubs, cross-subsystem bridges, and cross-modal contracts.".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                        ("limit", prop("integer", "Maximum questions to return (default 15).")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                            ("limit", prop("integer", "Maximum questions to return (default 15).")),
+                        ],
+                        true,
+                        false,
+                    ),
                     &[],
                 ),
                 annotations: read_only_ann("Suggested Architecture Questions"),
@@ -738,10 +822,14 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_hyperedges".to_string(),
                 description: "Call to inspect multi-entity group relationships (such as shared transactions or workflows linking three or more nodes).".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                        ("limit", prop("integer", "Maximum hyperedges to return (default 50).")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                            ("limit", prop("integer", "Maximum hyperedges to return (default 50).")),
+                        ],
+                        true,
+                        false,
+                    ),
                     &[],
                 ),
                 annotations: read_only_ann("List Hyperedges"),
@@ -750,11 +838,15 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_get_section".to_string(),
                 description: "Call when you need the body of one Markdown heading from a repository document without reading the whole file (confined to repo root and secret-redacted).".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("file", prop("string", "Relative path to Markdown file inside repository.")),
-                        ("heading", prop("string", "Heading text to extract.")),
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("file", prop("string", "Relative path to Markdown file inside repository.")),
+                            ("heading", prop("string", "Heading text to extract.")),
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                        ],
+                        false,
+                        false,
+                    ),
                     &["file", "heading"],
                 ),
                 annotations: read_only_ann("Get Redacted Doc Section"),
@@ -763,12 +855,16 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_cross_impact".to_string(),
                 description: "Call before changing a shared table, interface, or cross-language contract to see downstream blast radius across code, SQL, Terraform, COBOL, and docs.".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("targets", prop_array_str("Target node canonical IDs or labels.")),
-                        ("target", prop("string", "Single target node convenience alias.")),
-                        ("max_hops", prop("integer", "Maximum traversal hops (default 3).")),
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("targets", prop_array_str("Target node canonical IDs or labels.")),
+                            ("target", prop("string", "Single target node convenience alias.")),
+                            ("max_hops", prop("integer", "Maximum traversal hops (default 3).")),
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                        ],
+                        true,
+                        true,
+                    ),
                     &[],
                 ),
                 annotations: read_only_ann("Cross-Modal & Cross-Repo Impact"),
@@ -777,12 +873,16 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_diff_impact".to_string(),
                 description: "Call before committing or reviewing a branch to see which subsystems, hubs, and cross-modal dependencies a local git diff or file list touches.".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("base_ref", prop("string", "Git base ref (default HEAD~1).")),
-                        ("head_ref", prop("string", "Git head ref (default HEAD).")),
-                        ("files", prop_array_str("Optional explicit changed relative file paths.")),
-                        ("project_dir", prop("string", "Optional repository or worktree path.")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("base_ref", prop("string", "Git base ref (default HEAD~1).")),
+                            ("head_ref", prop("string", "Git head ref (default HEAD).")),
+                            ("files", prop_array_str("Optional explicit changed relative file paths.")),
+                            ("project_dir", prop("string", "Optional repository or worktree path alias.")),
+                        ],
+                        true,
+                        true,
+                    ),
                     &[],
                 ),
                 annotations: read_only_ann("Local Git Diff Impact & Hub Audit"),
@@ -791,12 +891,16 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_global_query".to_string(),
                 description: "Call in multi-repo workspaces to search symbols and cross-repo links across all repositories in a built global graph.".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("query", prop("string", "Cross-repo concept or symbol query.")),
-                        ("repo", prop("string", "Optional repository name filter.")),
-                        ("limit", prop("integer", "Maximum results (default 25).")),
-                        ("global_graph_path", prop("string", "Optional explicit global-graph.bin path.")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("query", prop("string", "Cross-repo concept or symbol query.")),
+                            ("repo", prop("string", "Optional repository name filter.")),
+                            ("limit", prop("integer", "Maximum results (default 25).")),
+                            ("global_graph_path", prop("string", "Optional explicit global-graph.bin path.")),
+                        ],
+                        false,
+                        false,
+                    ),
                     &["query"],
                 ),
                 annotations: read_only_ann("Cross-Repo Global Graph Query"),
@@ -805,11 +909,15 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_export".to_string(),
                 description: "Call when you need to write graph artifacts to disk (report, html, gfy1, callflow, tree, wiki, obsidian, canvas, graphml, svg, cypher, or all).".to_string(),
                 input_schema: schema_obj(
-                    vec![
-                        ("format", prop("string", "Export format: report|html|gfy1|callflow|tree|wiki|obsidian|canvas|graphml|svg|cypher|all.")),
-                        ("out_dir", prop("string", "Optional relative output directory inside the repository (default .atlas/exports, or $ATLAS_DIR/exports when ATLAS_DIR is set).")),
-                        ("project_dir", prop("string", "Optional repository path.")),
-                    ],
+                    with_common_props(
+                        vec![
+                            ("format", prop("string", "Export format: report|html|gfy1|callflow|tree|wiki|obsidian|canvas|graphml|svg|cypher|all.")),
+                            ("out_dir", prop("string", "Optional relative output directory inside the repository (default .atlas/exports, or $ATLAS_DIR/exports when ATLAS_DIR is set).")),
+                            ("project_dir", prop("string", "Optional repository path alias.")),
+                        ],
+                        false,
+                        false,
+                    ),
                     &["format"],
                 ),
                 annotations: ToolAnnotations {
@@ -824,7 +932,11 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 name: "atlas_graph_stats".to_string(),
                 description: "Call to check graph size, language/kind breakdown, unresolved call count, and whether the graph is stale relative to git HEAD.".to_string(),
                 input_schema: schema_obj(
-                    vec![("project_dir", prop("string", "Optional repository or worktree path."))],
+                    with_common_props(
+                        vec![("project_dir", prop("string", "Optional repository or worktree path alias."))],
+                        true,
+                        false,
+                    ),
                     &[],
                 ),
                 annotations: read_only_ann("Atlas Graph Stats & Freshness"),
@@ -847,7 +959,59 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
             );
         }
 
-        let root = self.resolve_project(args);
+        let verbose = Self::extract_verbose(args);
+        let wait_ms = match Self::extract_wait_ms(args) {
+            Ok(ms) => ms,
+            Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+        };
+
+        // `atlas_global_query` only validates project_root if the caller explicitly passed one.
+        if name == "atlas_global_query" {
+            let explicit_root = match extract_mcp_optional_root(args) {
+                Ok(opt) => opt,
+                Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+            };
+            if let Some(p) = explicit_root {
+                let allow_home = extract_mcp_allow_home(args, self.allow_home_root);
+                if let Err(e) = resolve_project_root(&p, allow_home) {
+                    return ToolResult::err(ErrorClass::PolicyDenied, e);
+                }
+            }
+            let Some(q) = args.get("query").and_then(JsonValue::as_str) else {
+                return ToolResult::err(ErrorClass::InvalidParams, "missing 'query'");
+            };
+            let repo_filter = args.get("repo").and_then(JsonValue::as_str);
+            let limit = match parse_mcp_usize(args, "limit", 25) {
+                Ok(v) => v,
+                Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+            };
+            let global_path = match args.get("global_graph_path").and_then(JsonValue::as_str) {
+                Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+                _ => default_global_graph_paths().0,
+            };
+            if let Err(e) = crate::project_root::validate_safe_file_path(&global_path) {
+                return ToolResult::err(ErrorClass::PolicyDenied, e);
+            }
+            return match load_global_graph(&global_path) {
+                Ok(gg) => {
+                    let out = global_query(&gg, q, repo_filter, limit);
+                    Self::finish_read_json(out, None, verbose, None)
+                }
+                Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+            };
+        }
+
+        let root = match self.resolve_project(args) {
+            Ok(r) => r,
+            Err(e) => {
+                let class = if e.contains("must be a non-empty string") {
+                    ErrorClass::InvalidParams
+                } else {
+                    ErrorClass::PolicyDenied
+                };
+                return ToolResult::err(class, e);
+            }
+        };
 
         match name {
             "atlas_build" => {
@@ -867,11 +1031,11 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                         ),
                     );
                 }
-                let wait_seconds = args
-                    .get("wait_seconds")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(DEFAULT_BUILD_WAIT_SECS)
-                    .min(MAX_BUILD_WAIT_SECS);
+                let wait_seconds =
+                    match parse_mcp_u64(args, "wait_seconds", DEFAULT_BUILD_WAIT_SECS) {
+                        Ok(v) => v.min(MAX_BUILD_WAIT_SECS),
+                        Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                    };
                 let estimate_only = args
                     .get("estimate_only")
                     .and_then(JsonValue::as_bool)
@@ -896,8 +1060,16 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 let (ans, is_err) =
                     self.builds
                         .build_and_wait(&root, &store, est, wait_seconds, force);
+                if !is_err {
+                    self.invalidate_cached_root(&root);
+                }
+                let text = if verbose || is_err {
+                    ans.to_json_string()
+                } else {
+                    shape_json_object(ans, &CompactConfig::default()).serialized
+                };
                 ToolResult {
-                    text: ans.to_json_string(),
+                    text,
                     is_error: is_err,
                     fence_stored_data: false,
                 }
@@ -906,29 +1078,52 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 let Some(q) = args.get("query").and_then(JsonValue::as_str) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'query'");
                 };
-                let max_nodes = args
-                    .get("max_nodes")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(24) as usize;
-                let max_chars = args
-                    .get("max_chars")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(12_000) as usize;
+                let max_nodes = match parse_mcp_usize(args, "max_nodes", 24) {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
+                let explicit_max_chars = match parse_mcp_opt_usize(args, "max_chars") {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
                 let fuzzy = args
                     .get("fuzzy")
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(true);
-                match self.load_graph_for_tool(&root, name) {
-                    Ok((g, behind)) => {
+                let filter = RustFilter::from_mcp_args(args);
+                match self.load_snapshot_for_tool(&root, wait_ms) {
+                    Ok((snap, behind)) => {
                         let behind_overhead = behind.as_ref().map_or(0, |info| {
                             let commits_len =
                                 info.behind_commits.map_or(4, |n| n.to_string().len());
-                            // `,"behind_commits":<n>,"analysed_at":"<ts>","analysed_commit":"<sha>"`
                             64 + commits_len + info.analysed_at.len() + info.analysed_commit.len()
                         });
-                        let effective_budget = max_chars.saturating_sub(behind_overhead);
-                        let res = query_subgraph(&g, q, max_nodes, effective_budget, fuzzy);
-                        Self::finish_read_json(res.to_json(&g), behind)
+                        let (query_budget, compact_budget) = match explicit_max_chars {
+                            Some(m) => {
+                                let capped = if verbose {
+                                    m
+                                } else {
+                                    m.min(COMPACT_DEFAULT_BYTES)
+                                };
+                                (capped.saturating_sub(behind_overhead), Some(capped))
+                            }
+                            None => (12_000usize.saturating_sub(behind_overhead), None),
+                        };
+                        let res = query_subgraph_indexed(
+                            &snap.graph,
+                            &snap.search_index,
+                            q,
+                            max_nodes,
+                            query_budget,
+                            fuzzy,
+                            &filter,
+                        );
+                        Self::finish_read_json(
+                            res.to_json(&snap.graph),
+                            behind,
+                            verbose,
+                            compact_budget,
+                        )
                     }
                     Err(res) => res,
                 }
@@ -940,13 +1135,15 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                 let Some(tgt) = args.get("target").and_then(JsonValue::as_str) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'target'");
                 };
-                let max_depth = args
-                    .get("max_depth")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(6) as usize;
-                match self.load_graph_for_tool(&root, name) {
-                    Ok((g, behind)) => match shortest_path(&g, src, tgt, max_depth) {
-                        Some(p) => Self::finish_read_json(p.to_json(&g), behind),
+                let max_depth = match parse_mcp_usize(args, "max_depth", 6) {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
+                match self.load_snapshot_for_tool(&root, wait_ms) {
+                    Ok((snap, behind)) => match shortest_path(&snap.graph, src, tgt, max_depth) {
+                        Some(p) => {
+                            Self::finish_read_json(p.to_json(&snap.graph), behind, verbose, None)
+                        }
                         None => Self::finish_read_json(
                             JsonValue::object(vec![
                                 ("found", JsonValue::Bool(false)),
@@ -954,6 +1151,8 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                                 ("target", JsonValue::Str(tgt.to_string())),
                             ]),
                             behind,
+                            verbose,
+                            None,
                         ),
                     },
                     Err(res) => res,
@@ -973,19 +1172,27 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                             .collect()
                     })
                     .unwrap_or_default();
-                match self.load_graph_for_tool(&root, name) {
-                    Ok((g, behind)) => {
-                        let out = explain_concept(&g, q, &memories);
-                        Self::finish_read_json(out, behind)
+                let filter = RustFilter::from_mcp_args(args);
+                match self.load_snapshot_for_tool(&root, wait_ms) {
+                    Ok((snap, behind)) => {
+                        let out = explain_concept_filtered(&snap.graph, q, &memories, &filter);
+                        Self::finish_read_json(out, behind, verbose, None)
                     }
                     Err(res) => res,
                 }
             }
             "atlas_communities" => {
-                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(50) as usize;
-                let filter_id = args.get("community_id").and_then(JsonValue::as_u64);
-                match self.load_graph_for_tool(&root, name) {
-                    Ok((g, behind)) => {
+                let limit = match parse_mcp_usize(args, "limit", 50) {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
+                let filter_id = match parse_mcp_opt_u64(args, "community_id") {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
+                match self.load_snapshot_for_tool(&root, wait_ms) {
+                    Ok((snap, behind)) => {
+                        let g = &snap.graph;
                         let items: Vec<JsonValue> = g
                             .communities
                             .iter()
@@ -1020,42 +1227,64 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                             ("count", JsonValue::Int(items.len() as i64)),
                             ("communities", JsonValue::Array(items)),
                         ]);
-                        Self::finish_read_json(val, behind)
+                        Self::finish_read_json(val, behind, verbose, None)
                     }
                     Err(res) => res,
                 }
             }
             "atlas_god_nodes" => {
-                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20) as usize;
-                match self.load_graph_for_tool(&root, name) {
-                    Ok((g, behind)) => {
-                        Self::finish_read_json(Self::god_nodes_json(&g, limit), behind)
-                    }
+                let limit = match parse_mcp_usize(args, "limit", 20) {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
+                match self.load_snapshot_for_tool(&root, wait_ms) {
+                    Ok((snap, behind)) => Self::finish_read_json(
+                        Self::god_nodes_json(&snap.graph, limit),
+                        behind,
+                        verbose,
+                        None,
+                    ),
                     Err(res) => res,
                 }
             }
             "atlas_surprises" => {
-                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(20) as usize;
-                match self.load_graph_for_tool(&root, name) {
-                    Ok((g, behind)) => {
-                        Self::finish_read_json(Self::surprises_json(&g, limit), behind)
-                    }
+                let limit = match parse_mcp_usize(args, "limit", 20) {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
+                match self.load_snapshot_for_tool(&root, wait_ms) {
+                    Ok((snap, behind)) => Self::finish_read_json(
+                        Self::surprises_json(&snap.graph, limit),
+                        behind,
+                        verbose,
+                        None,
+                    ),
                     Err(res) => res,
                 }
             }
             "atlas_questions" => {
-                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(15) as usize;
-                match self.load_graph_for_tool(&root, name) {
-                    Ok((g, behind)) => {
-                        Self::finish_read_json(Self::questions_json(&g, limit), behind)
-                    }
+                let limit = match parse_mcp_usize(args, "limit", 15) {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
+                match self.load_snapshot_for_tool(&root, wait_ms) {
+                    Ok((snap, behind)) => Self::finish_read_json(
+                        Self::questions_json(&snap.graph, limit),
+                        behind,
+                        verbose,
+                        None,
+                    ),
                     Err(res) => res,
                 }
             }
             "atlas_hyperedges" => {
-                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(50) as usize;
-                match self.load_graph_for_tool(&root, name) {
-                    Ok((g, behind)) => {
+                let limit = match parse_mcp_usize(args, "limit", 50) {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
+                match self.load_snapshot_for_tool(&root, wait_ms) {
+                    Ok((snap, behind)) => {
+                        let g = &snap.graph;
                         let items: Vec<JsonValue> = g
                             .hyperedges
                             .iter()
@@ -1083,7 +1312,7 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                             ("count", JsonValue::Int(items.len() as i64)),
                             ("hyperedges", JsonValue::Array(items)),
                         ]);
-                        Self::finish_read_json(val, behind)
+                        Self::finish_read_json(val, behind, verbose, None)
                     }
                     Err(res) => res,
                 }
@@ -1100,13 +1329,29 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                         let redacted = redact(&sec, PrivacyMode::Redact)
                             .map(|r| r.text)
                             .unwrap_or(sec);
-                        ToolResult::ok_fenced(redacted)
+                        let defanged = defang_prompt_sentinels(&redacted);
+                        let cfg = if verbose {
+                            CompactConfig::verbose()
+                        } else {
+                            CompactConfig::default()
+                        };
+                        let shaped = shape_text(&defanged, &cfg);
+                        ToolResult::ok_fenced(shaped.text)
                     }
                     Err(e) => {
-                        let class = if e.to_ascii_lowercase().contains("escape")
-                            || e.to_ascii_lowercase().contains("symlink")
-                            || e.to_ascii_lowercase().contains("traversal")
-                            || e.to_ascii_lowercase().contains("absolute")
+                        let low = e.to_ascii_lowercase();
+                        let class = if low.contains("policy denied")
+                            || low.contains("sensitive")
+                            || low.contains("protected")
+                            || low.contains("unsafe")
+                            || low.contains("device")
+                            || low.contains("only documentation")
+                            || low.contains("exceeds maximum")
+                            || low.contains("escape")
+                            || low.contains("symlink")
+                            || low.contains("traversal")
+                            || low.contains("absolute")
+                            || low.contains("ads")
                         {
                             ErrorClass::PolicyDenied
                         } else {
@@ -1138,15 +1383,18 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                         "missing 'targets' or 'target'",
                     );
                 }
-                let max_hops = args
-                    .get("max_hops")
-                    .and_then(JsonValue::as_u64)
-                    .unwrap_or(3) as usize;
-                match self.load_graph_for_tool(&root, name) {
-                    Ok((g, behind)) => match try_cross_impact(&g, &targets, max_hops) {
-                        Ok(val) => Self::finish_read_json(val, behind),
-                        Err(e) => ToolResult::err(ErrorClass::NotFound, e),
-                    },
+                let max_hops = match parse_mcp_usize(args, "max_hops", 3) {
+                    Ok(v) => v,
+                    Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
+                };
+                let filter = RustFilter::from_mcp_args(args);
+                match self.load_snapshot_for_tool(&root, wait_ms) {
+                    Ok((snap, behind)) => {
+                        match try_cross_impact_filtered(&snap.graph, &targets, max_hops, &filter) {
+                            Ok(val) => Self::finish_read_json(val, behind, verbose, None),
+                            Err(e) => ToolResult::err(ErrorClass::NotFound, e),
+                        }
+                    }
                     Err(res) => res,
                 }
             }
@@ -1166,27 +1414,41 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                             .map(String::from)
                             .collect()
                     });
+                let filter = RustFilter::from_mcp_args(args);
 
                 if explicit_files.is_none() {
-                    // Check revisions BEFORE touching or building the graph so an injected git
-                    // option is always refused immediately with InvalidParams.
                     if let Err(e) = resolve_commit_range(&root, base_ref, head_ref) {
                         return ToolResult::err(ErrorClass::InvalidParams, e);
                     }
                 }
 
-                match self.load_graph_for_tool(&root, name) {
-                    Ok((g, behind)) => {
+                match self.load_snapshot_for_tool(&root, wait_ms) {
+                    Ok((snap, behind)) => {
                         if let Some(files) = explicit_files {
-                            let rep = diff_impact_for_files(&g, base_ref, head_ref, &files, None);
-                            Self::finish_read_json(rep.to_json(), behind)
+                            let rep = diff_impact_for_files_filtered(
+                                &snap.graph,
+                                base_ref,
+                                head_ref,
+                                &files,
+                                None,
+                                &filter,
+                            );
+                            Self::finish_read_json(rep.to_json(), behind, verbose, None)
                         } else {
                             let range = match resolve_commit_range(&root, base_ref, head_ref) {
                                 Ok(range) => range,
                                 Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),
                             };
-                            match diff_impact_between(&g, &root, &range, None) {
-                                Ok(rep) => Self::finish_read_json(rep.to_json(), behind),
+                            match diff_impact_between_filtered(
+                                &snap.graph,
+                                &root,
+                                &range,
+                                None,
+                                &filter,
+                            ) {
+                                Ok(rep) => {
+                                    Self::finish_read_json(rep.to_json(), behind, verbose, None)
+                                }
                                 Err(e) => ToolResult::err(ErrorClass::Internal, e),
                             }
                         }
@@ -1194,82 +1456,34 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                     Err(res) => res,
                 }
             }
-            "atlas_global_query" => {
-                let Some(q) = args.get("query").and_then(JsonValue::as_str) else {
-                    return ToolResult::err(ErrorClass::InvalidParams, "missing 'query'");
-                };
-                let repo_filter = args.get("repo").and_then(JsonValue::as_str);
-                let limit = args.get("limit").and_then(JsonValue::as_u64).unwrap_or(25) as usize;
-                let global_path = match args.get("global_graph_path").and_then(JsonValue::as_str) {
-                    Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
-                    _ => default_global_graph_paths().0,
-                };
-                match load_global_graph(&global_path) {
-                    Ok(gg) => {
-                        let out = global_query(&gg, q, repo_filter, limit);
-                        ToolResult::ok_fenced(out.to_json_string())
-                    }
-                    Err(e) => ToolResult::err(ErrorClass::NotFound, e),
-                }
-            }
             "atlas_export" => {
+                if self.read_only {
+                    return ToolResult::err(
+                        ErrorClass::PolicyDenied,
+                        "atlas_export is not permitted in read-only mode",
+                    );
+                }
                 let Some(format) = args.get("format").and_then(JsonValue::as_str) else {
                     return ToolResult::err(ErrorClass::InvalidParams, "missing 'format'");
                 };
-                let out_dir = match args.get("out_dir").and_then(JsonValue::as_str) {
-                    Some(rel) if !rel.trim().is_empty() => {
-                        let trimmed = rel.trim();
-                        if trimmed.contains('\0')
-                            || trimmed.starts_with('/')
-                            || trimmed.starts_with('\\')
-                            || trimmed.contains(':')
-                        {
+                let out_dir = match args.get("out_dir") {
+                    None | Some(JsonValue::Null) => resolve_atlas_dir(&root).join("exports"),
+                    Some(v) => {
+                        let Some(rel) = v.as_str() else {
                             return ToolResult::err(
-                                ErrorClass::PolicyDenied,
-                                "out_dir must be a relative path confined inside project_dir",
+                                ErrorClass::InvalidParams,
+                                "'out_dir' must be a relative path string",
                             );
-                        }
-                        let p = Path::new(trimmed);
-                        if p.is_absolute()
-                            || p.components().any(|c| {
-                                !matches!(
-                                    c,
-                                    std::path::Component::Normal(_) | std::path::Component::CurDir
-                                )
-                            })
-                        {
-                            return ToolResult::err(
-                                ErrorClass::PolicyDenied,
-                                "out_dir must be a relative path confined inside project_dir",
-                            );
-                        }
-                        let canon_root =
-                            std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-                        let mut cur = canon_root.clone();
-                        for comp in p.components() {
-                            if let std::path::Component::Normal(seg) = comp {
-                                cur.push(seg);
-                                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                                    if crate::detect::is_symlink_or_reparse(&meta) {
-                                        return ToolResult::err(
-                                            ErrorClass::PolicyDenied,
-                                            "out_dir cannot traverse symlinks or junctions",
-                                        );
-                                    }
-                                    if let Ok(canon_cur) = std::fs::canonicalize(&cur) {
-                                        if !canon_cur.starts_with(&canon_root) {
-                                            return ToolResult::err(
-                                                ErrorClass::PolicyDenied,
-                                                "out_dir escapes project_dir",
-                                            );
-                                        }
-                                    }
-                                }
+                        };
+                        if rel.trim().is_empty() {
+                            resolve_atlas_dir(&root).join("exports")
+                        } else {
+                            match validate_confined_out_dir(&root, rel) {
+                                Ok(dir) => dir,
+                                Err(e) => return ToolResult::err(ErrorClass::PolicyDenied, e),
                             }
                         }
-                        cur
                     }
-                    _ => resolve_atlas_dir(&root).join("exports"),
                 };
                 match self.load_graph_for_root(&root) {
                     Ok(g) => match run_export_format(&g, &root, &out_dir, format) {
@@ -1288,15 +1502,27 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                                     ),
                                 ),
                             ]);
-                            ToolResult::ok(payload.to_json_pretty())
+                            if verbose {
+                                ToolResult::ok(payload.to_json_pretty())
+                            } else {
+                                ToolResult::ok(
+                                    shape_json_object(payload, &CompactConfig::default())
+                                        .serialized,
+                                )
+                            }
                         }
                         Err(e) => ToolResult::err(ErrorClass::InvalidParams, e),
                     },
                     Err(e) => ToolResult::err(ErrorClass::NotFound, e),
                 }
             }
-            "atlas_graph_stats" => match self.load_graph_for_tool(&root, name) {
-                Ok((g, behind)) => Self::finish_read_json(self.stats_json(&root, &g), behind),
+            "atlas_graph_stats" => match self.load_snapshot_for_tool(&root, wait_ms) {
+                Ok((snap, behind)) => Self::finish_read_json(
+                    self.stats_json(&root, &snap.graph),
+                    behind,
+                    verbose,
+                    None,
+                ),
                 Err(res) => res,
             },
             _ => ToolResult::err(ErrorClass::NotFound, format!("unknown tool: {name}")),
@@ -1349,23 +1575,35 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
     }
 
     fn read_resource(&self, uri: &str) -> Result<String, (ErrorClass, String)> {
-        let g = self
-            .load_graph_for_root(&self.default_root)
-            .map_err(|e| (ErrorClass::NotFound, e))?;
+        let root = resolve_project_root(&self.default_root, self.allow_home_root)
+            .map_err(|e| (ErrorClass::PolicyDenied, e))?;
+        let store = resolve_atlas_dir(&root);
+        let g = self.load_graph_for_root(&root).map_err(|e| {
+            if SnapshotKey::probe(&store).is_some() {
+                (
+                    ErrorClass::Internal,
+                    format!("ERROR: corrupt graph store: {e}"),
+                )
+            } else {
+                (ErrorClass::NotFound, e)
+            }
+        })?;
 
-        let raw = match uri {
+        match uri {
             "atlas://report" => {
                 let surprises = find_surprising_connections(&g, 20);
                 let questions = generate_questions(&g, 15);
-                let bin = resolve_atlas_dir(&self.default_root).join(ATLAS_BIN_NAME);
-                let stale = check_staleness(&self.default_root, &bin);
-                render_graph_report(&g, &surprises, &questions, None, Some(&stale.reason))
+                let bin = resolve_atlas_dir(&root).join(ATLAS_BIN_NAME);
+                let stale = check_staleness(&root, &bin);
+                let raw =
+                    render_graph_report(&g, &surprises, &questions, None, Some(&stale.reason));
+                Ok(fence_markdown_output(&raw))
             }
-            "atlas://stats" => self.stats_json(&self.default_root, &g).to_json_pretty(),
-            "atlas://god-nodes" => Self::god_nodes_json(&g, 25).to_json_pretty(),
-            "atlas://surprises" => Self::surprises_json(&g, 25).to_json_pretty(),
+            "atlas://stats" => Ok(fence_json_resource(self.stats_json(&root, &g))),
+            "atlas://god-nodes" => Ok(fence_json_resource(Self::god_nodes_json(&g, 25))),
+            "atlas://surprises" => Ok(fence_json_resource(Self::surprises_json(&g, 25))),
             "atlas://audit" => {
-                let diff_json = match diff_impact(&g, &self.default_root, "HEAD~1", "HEAD", None) {
+                let diff_json = match diff_impact(&g, &root, "HEAD~1", "HEAD", None) {
                     Ok(rep) => rep.to_json(),
                     Err(msg) => JsonValue::object(vec![("note", JsonValue::Str(msg))]),
                 };
@@ -1378,13 +1616,11 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                         JsonValue::Int(g.unresolved_calls.len() as i64),
                     ),
                 ]);
-                audit.to_json_pretty()
+                Ok(fence_json_resource(audit))
             }
-            "atlas://questions" => Self::questions_json(&g, 20).to_json_pretty(),
-            _ => return Err((ErrorClass::NotFound, format!("unknown resource uri: {uri}"))),
-        };
-
-        Ok(fence_stored_data(&raw))
+            "atlas://questions" => Ok(fence_json_resource(Self::questions_json(&g, 20))),
+            _ => Err((ErrorClass::NotFound, format!("unknown resource uri: {uri}"))),
+        }
     }
 }
 
@@ -1394,7 +1630,21 @@ pub fn run_mcp_server(
     access: Access,
     http_addr: Option<String>,
 ) -> Result<(), String> {
-    let handler = Arc::new(AtlasMcpHandler::new_with_access(repo_root, access));
+    run_mcp_server_with_options(repo_root, access, http_addr, false)
+}
+
+/// Runs the `atlas-mcp` server with explicit `allow_home_root` override.
+pub fn run_mcp_server_with_options(
+    repo_root: PathBuf,
+    access: Access,
+    http_addr: Option<String>,
+    allow_home_root: bool,
+) -> Result<(), String> {
+    let handler = Arc::new(AtlasMcpHandler::new_with_options(
+        repo_root,
+        access,
+        allow_home_root,
+    ));
     validate_zero_overlap(&handler.tools())?;
 
     if let Some(addr) = http_addr {
@@ -1455,15 +1705,22 @@ pub fn run_mcp_server(
 /// Entrypoint used by `src/bin/atlas_mcp.rs`.
 pub fn run_mcp_cli(args: &[String]) -> i32 {
     let mut repo_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut explicit_repo = false;
+    let mut allow_home_root = false;
     let mut access = Access::ReadWrite;
     let mut http_addr: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--repo" | "--root" if i + 1 < args.len() => {
+            "--repo" | "--root" | "--project-root" if i + 1 < args.len() => {
                 repo_root = PathBuf::from(&args[i + 1]);
+                explicit_repo = true;
                 i += 2;
+            }
+            "--allow-home-root" => {
+                allow_home_root = true;
+                i += 1;
             }
             "--readonly" | "--read-only" => {
                 access = Access::ReadOnly;
@@ -1479,7 +1736,7 @@ pub fn run_mcp_cli(args: &[String]) -> i32 {
             }
             "--help" | "-h" => {
                 println!(
-                    "atlas-mcp {}\n\nUsage: atlas-mcp [--repo <path>] [--readonly] [--http <addr>]",
+                    "atlas-mcp {}\n\nUsage: atlas-mcp [--project-root <path>] [--repo <path>] [--allow-home-root] [--readonly] [--http <addr>]",
                     env!("CARGO_PKG_VERSION")
                 );
                 return 0;
@@ -1491,7 +1748,14 @@ pub fn run_mcp_cli(args: &[String]) -> i32 {
         }
     }
 
-    match run_mcp_server(repo_root, access, http_addr) {
+    if explicit_repo {
+        if let Err(e) = resolve_project_root(&repo_root, allow_home_root) {
+            eprintln!("atlas-mcp error: {e}");
+            return 1;
+        }
+    }
+
+    match run_mcp_server_with_options(repo_root, access, http_addr, allow_home_root) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("atlas-mcp error: {e}");

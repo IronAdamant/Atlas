@@ -173,16 +173,29 @@ fn safe_redact(text: &str) -> String {
 pub fn ingest_layer0(root: &Path) -> Result<(Vec<ExtractedUnit>, HashSet<String>), String> {
     let mut per_file: BTreeMap<String, ExtractedUnit> = BTreeMap::new();
     let mut covered: HashSet<String> = HashSet::new();
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return Ok((Vec::new(), covered));
+    };
 
     let stele_dir = root.join(".stele-context");
-    if stele_dir.is_dir() {
-        ingest_harness_dir(&stele_dir, "layer0_stele", &mut per_file, &mut covered);
+    if let Some(safe_stele) = crate::path_guards::confined_dir_under(root, &canon_root, &stele_dir)
+    {
+        ingest_harness_dir(
+            &canon_root,
+            &safe_stele,
+            "layer0_stele",
+            &mut per_file,
+            &mut covered,
+        );
     }
 
     let wikifier_dir = root.join(".wikifier");
-    if wikifier_dir.is_dir() {
+    if let Some(safe_wiki) =
+        crate::path_guards::confined_dir_under(root, &canon_root, &wikifier_dir)
+    {
         ingest_harness_dir(
-            &wikifier_dir,
+            &canon_root,
+            &safe_wiki,
             "layer0_wikifier",
             &mut per_file,
             &mut covered,
@@ -205,13 +218,14 @@ fn is_layer0_definition_role(sym: &JsonValue) -> bool {
 }
 
 fn ingest_harness_dir(
+    canon_root: &Path,
     dir: &Path,
     tier: &str,
     per_file: &mut BTreeMap<String, ExtractedUnit>,
     covered: &mut HashSet<String>,
 ) {
     let mut json_files = Vec::new();
-    collect_json_files(dir, 0, &mut json_files);
+    collect_json_files(canon_root, dir, 0, &mut json_files);
     json_files.sort();
 
     for path in json_files {
@@ -228,23 +242,21 @@ fn ingest_harness_dir(
         {
             continue;
         }
-        let Ok(meta) = fs::metadata(&path) else {
+        let Ok(bytes) = crate::path_guards::read_bounded_bytes(&path, MAX_LAYER0_JSON_BYTES) else {
             continue;
         };
-        if meta.len() > MAX_LAYER0_JSON_BYTES {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = String::from_utf8(bytes) else {
             continue;
         };
-        let Ok(val) = JsonValue::parse(&raw) else {
+        let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        let Ok(val) = JsonValue::parse(clean) else {
             continue;
         };
         ingest_json_document(&val, tier, per_file, covered);
     }
 }
 
-fn collect_json_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_json_files(canon_root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 4 {
         return;
     }
@@ -256,15 +268,21 @@ fn collect_json_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if crate::detect::is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        let Ok(canon_p) = fs::canonicalize(&p) else {
+            continue;
+        };
+        if !canon_p.starts_with(canon_root) {
             continue;
         }
         if meta.is_dir() {
-            collect_json_files(&p, depth + 1, out);
+            collect_json_files(canon_root, &canon_p, depth + 1, out);
         } else if meta.is_file() {
             if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                 if ext.eq_ignore_ascii_case("json") {
-                    out.push(p);
+                    out.push(canon_p);
                 }
             }
         }
@@ -583,65 +601,100 @@ fn add_layer0_symbol(
 /// (`hot`, `dead_end`, `stale`, `decided`) for `graph.html`.
 pub fn read_learning_overlay(root: &Path, mnema_dir: Option<&Path>) -> LearningOverlay {
     let mut overlay = LearningOverlay::default();
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return overlay;
+    };
 
-    // 1. `.stele-context/` signals
+    // 1. `.stele-context/` signals (strictly confined, zero symlinks/junctions)
     let stele_dir = root.join(".stele-context");
-    if stele_dir.is_dir() {
+    if let Some(safe_stele) = crate::path_guards::confined_dir_under(root, &canon_root, &stele_dir)
+    {
         for fname in [
             "signals.json",
             "overlay.json",
             "staleness.json",
             "hotspots.json",
         ] {
-            read_overlay_json_file(&stele_dir.join(fname), "stele", &mut overlay);
+            read_overlay_json_file(&canon_root, &safe_stele.join(fname), "stele", &mut overlay);
         }
     }
 
     // 2. `.libellus/` decision & ledger signals
     let libellus_dir = root.join(".libellus");
-    if libellus_dir.is_dir() {
+    if let Some(safe_lib) = crate::path_guards::confined_dir_under(root, &canon_root, &libellus_dir)
+    {
         for fname in [
             "decisions.json",
             "records.json",
             "signals.json",
             "index.json",
         ] {
-            read_overlay_json_file(&libellus_dir.join(fname), "libellus", &mut overlay);
+            read_overlay_json_file(&canon_root, &safe_lib.join(fname), "libellus", &mut overlay);
         }
-        read_libellus_markdown_decisions(&libellus_dir, &mut overlay);
+        read_libellus_markdown_decisions(&canon_root, &safe_lib, &mut overlay);
     }
 
     // 3. Optional `mnema` signals (repo-local `.mnema/` or explicit `mnema_dir`)
     let local_mnema = root.join(".mnema");
-    if local_mnema.is_dir() {
+    if let Some(safe_mnema) =
+        crate::path_guards::confined_dir_under(root, &canon_root, &local_mnema)
+    {
         for fname in ["signals.json", "overlay.json", "memories.json"] {
-            read_overlay_json_file(&local_mnema.join(fname), "mnema", &mut overlay);
+            read_overlay_json_file(&canon_root, &safe_mnema.join(fname), "mnema", &mut overlay);
         }
     }
     if let Some(mdir) = mnema_dir {
-        if mdir.is_dir() {
-            for fname in ["signals.json", "overlay.json", "memories.json"] {
-                read_overlay_json_file(&mdir.join(fname), "mnema", &mut overlay);
+        if let Ok(meta) = fs::symlink_metadata(mdir) {
+            if !crate::detect::is_symlink_or_reparse(&meta) {
+                if let Ok(canon_mdir) = fs::canonicalize(mdir) {
+                    if meta.is_dir() {
+                        for fname in ["signals.json", "overlay.json", "memories.json"] {
+                            read_overlay_json_file(
+                                &canon_mdir,
+                                &canon_mdir.join(fname),
+                                "mnema",
+                                &mut overlay,
+                            );
+                        }
+                    } else if meta.is_file() {
+                        let parent = canon_mdir.parent().unwrap_or(&canon_mdir);
+                        read_overlay_json_file(parent, &canon_mdir, "mnema", &mut overlay);
+                    }
+                }
             }
-        } else if mdir.is_file() {
-            read_overlay_json_file(mdir, "mnema", &mut overlay);
         }
     }
 
     overlay
 }
 
-fn read_overlay_json_file(path: &Path, source: &str, overlay: &mut LearningOverlay) {
+fn read_overlay_json_file(
+    canon_base: &Path,
+    path: &Path,
+    source: &str,
+    overlay: &mut LearningOverlay,
+) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !meta.is_file() || crate::detect::is_symlink_or_reparse(&meta) {
         return;
     }
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(canon_file) = fs::canonicalize(path) else {
         return;
     };
-    let Ok(val) = JsonValue::parse(&raw) else {
+    if !canon_file.starts_with(canon_base) {
+        return;
+    }
+    let Ok(bytes) = crate::path_guards::read_bounded_bytes(&canon_file, MAX_LAYER0_JSON_BYTES)
+    else {
+        return;
+    };
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return;
+    };
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let Ok(val) = JsonValue::parse(clean) else {
         return;
     };
 
@@ -820,7 +873,11 @@ fn record_overlay_target(overlay: &mut LearningOverlay, target: &str, ov: NodeOv
     }
 }
 
-fn read_libellus_markdown_decisions(libellus_dir: &Path, overlay: &mut LearningOverlay) {
+fn read_libellus_markdown_decisions(
+    canon_root: &Path,
+    libellus_dir: &Path,
+    overlay: &mut LearningOverlay,
+) {
     let Ok(rd) = fs::read_dir(libellus_dir) else {
         return;
     };
@@ -830,7 +887,13 @@ fn read_libellus_markdown_decisions(libellus_dir: &Path, overlay: &mut LearningO
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
-        if !meta.is_file() || meta.file_type().is_symlink() {
+        if !meta.is_file() || crate::detect::is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        let Ok(canon_p) = fs::canonicalize(&p) else {
+            continue;
+        };
+        if !canon_p.starts_with(canon_root) {
             continue;
         }
         let is_md = p
@@ -841,7 +904,11 @@ fn read_libellus_markdown_decisions(libellus_dir: &Path, overlay: &mut LearningO
         if !is_md {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&p) else {
+        let Ok(bytes) = crate::path_guards::read_bounded_bytes(&canon_p, MAX_LAYER0_JSON_BYTES)
+        else {
+            continue;
+        };
+        let Ok(content) = String::from_utf8(bytes) else {
             continue;
         };
         let fname = p

@@ -35,7 +35,7 @@ Atlas (`v0.1.1`, `GRAPH_SCHEMA_VERSION = 1`) is a clean-room, zero-dependency, p
 
 - **Zero external dependencies:** `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are all empty; `Cargo.lock` contains strictly `1` package (`atlas`).
 - **Memory-safe & portable:** `#![forbid(unsafe_code)]` on every crate root (`lib.rs`, `main.rs`, `atlas_mcp.rs`); Rust `1.83` (`edition = "2021"`). MIT licence.
-- **Verified Velum core:** Embeds `Velum/src/velum_core/` verbatim at `src/velum/` (32 `.rs` files) and verifies its SHA-256 stamp (`352250cb82fbb047a5ade911cf73ff6a960dd879fd8d386ddd45530fc0599aa8`) in `tests/velum_copy.rs`.
+- **Verified Velum core:** Embeds `Velum/src/velum_core/` (`v0.3.6`) verbatim at `src/velum/` (38 `.rs` files) and verifies its SHA-256 stamp (`b69971e0c5502ac9048d9025aab92a94e30da5690e5231939d9045734ce78e6d`) in `tests/velum_copy.rs`.
 - **Deterministic builds:** Canonical node sorting, integer-indexed CSR adjacency, and atomic `b"ATLS"` + CRC32C binary serialisation produce bit-identical `atlas.bin` output across repeated runs.
 
 ### Architecture, Extraction & Algorithms

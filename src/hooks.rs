@@ -2,22 +2,22 @@
 //! per-project store keying, and 4 deterministic detached Git hooks
 //! (`post-commit`, `post-checkout`, `post-merge`, `post-rewrite`) + `.gitattributes` merge driver.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::analytics::run_all_analytics;
+use crate::build_lock::BuildLockGuard;
 use crate::cluster::run_clustering;
 use crate::dedup::deduplicate_graph;
-use crate::detect::{git_env_vars, plain_path_string, resolve_root_repo};
+use crate::detect::{plain_path_string, resolve_root_repo};
+use crate::git_exec::{run_git_readonly, run_git_write};
 use crate::graph::{build_graph, load_atlas_bin, load_graph_json, save_atlas_bin, save_graph_json};
 use crate::resolve::extract_repository_with_report;
 use crate::shrink::{create_dated_backup, guard_save_graph};
 use crate::types::{now_ms, AtlasGraph};
 use crate::velum::crypto::sha256_hex;
 use crate::velum::json::JsonValue;
-use crate::velum::os_tools::run_with_deadline;
 
 /// Default output directory inside a repository.
 pub const DEFAULT_ATLAS_DIR: &str = ".atlas";
@@ -160,27 +160,12 @@ pub fn count_commits_behind(repo_root: &Path, analysed_commit: &str) -> Option<i
             return Some(0);
         }
     }
-    let root_str = plain_path_string(repo_root);
-    let env_owned = git_env_vars();
-    let env_refs: Vec<(&str, &str)> = env_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
     let range = format!("{trimmed}..HEAD");
-    let out = run_with_deadline(
-        "git",
-        &[
-            "-C",
-            &root_str,
-            "rev-list",
-            "--count",
-            "--end-of-options",
-            &range,
-        ],
-        None,
+    let out = run_git_readonly(
+        repo_root,
+        &["rev-list", "--count", "--end-of-options", &range],
         Duration::from_secs(5),
         1024,
-        &env_refs,
     )
     .ok()?;
     if out.exit_code != 0 || out.timed_out {
@@ -219,7 +204,6 @@ const HOOK_MARKER_START: &str = "# >>> atlas-hook-start >>>";
 const HOOK_MARKER_END: &str = "# <<< atlas-hook-end <<<";
 const ATTR_MARKER_START: &str = "# >>> atlas-merge-driver-start >>>";
 const ATTR_MARKER_END: &str = "# <<< atlas-merge-driver-end <<<";
-const SINGLE_FLIGHT_STALE_SECS: u64 = 600;
 
 /// Fast `<1ms` staleness check comparing Git `logs/HEAD` (fallback `HEAD`) mtime vs `atlas.bin` mtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,15 +320,12 @@ fn resolve_head_log_path(repo_root: &Path) -> Option<PathBuf> {
         }
     }
 
-    // Fallback: invoke `git rev-parse --git-path logs/HEAD` for exotic git layouts (GIT_DIR, etc.).
-    let repo_str = plain_path_string(repo_root);
-    if let Ok(out) = run_with_deadline(
-        "git",
-        &["-C", &repo_str, "rev-parse", "--git-path", "logs/HEAD"],
-        None,
+    // Fallback: invoke `git rev-parse --git-path logs/HEAD` for exotic git layouts.
+    if let Ok(out) = run_git_readonly(
+        repo_root,
+        &["rev-parse", "--git-path", "logs/HEAD"],
         Duration::from_secs(2),
         4096,
-        &[],
     ) {
         if out.exit_code == 0 {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -399,17 +380,14 @@ pub fn read_head_sha(repo_root: &Path) -> Option<String> {
         }
     }
 
-    let repo_str = plain_path_string(repo_root);
-    run_with_deadline(
-        "git",
-        &["-C", &repo_str, "rev-parse", "HEAD"],
-        None,
+    run_git_readonly(
+        repo_root,
+        &["rev-parse", "HEAD"],
         Duration::from_secs(2),
         1024,
-        &[],
     )
     .ok()
-    .filter(|o| o.exit_code == 0)
+    .filter(|o| o.exit_code == 0 && !o.timed_out)
     .and_then(|o| String::from_utf8(o.stdout).ok())
     .map(|s| s.trim().to_string())
     .filter(|s| !s.is_empty())
@@ -550,24 +528,124 @@ impl BuildSummary {
     }
 }
 
-/// Loads the existing graph from `atlas_dir` (`atlas.bin` preferred, fallback `graph.json`).
-pub fn load_existing_graph(atlas_dir: &Path) -> Result<AtlasGraph, String> {
-    let bin_path = atlas_dir.join(ATLAS_BIN_NAME);
-    if bin_path.exists() {
-        return load_atlas_bin(&bin_path);
-    }
-    let json_path = atlas_dir.join(ATLAS_JSON_NAME);
-    if json_path.exists() {
-        return load_graph_json(&json_path);
-    }
-    Err(format!(
-        "no graph artifact found in {} (run `atlas build` or call `atlas_build` first)",
-        atlas_dir.display()
-    ))
+/// Distinguishes a genuinely missing graph store (`UNINDEXED`) from a corrupt/truncated
+/// artifact on disk (`ERROR`) so callers fail closed instead of silently wiping corrupt stores.
+#[derive(Debug)]
+pub enum ExistingGraphState {
+    Missing,
+    Loaded(Box<AtlasGraph>),
+    Corrupt(String),
 }
 
-/// Executes the full Atlas build pipeline (extract -> build -> dedup -> cluster ->
-/// analytics -> shrink guard + pruned backup -> atomic save `atlas.bin` and optional `graph.json`).
+/// Inspects `atlas_dir` (`atlas.bin` preferred, fallback `graph.json`), cleanly separating
+/// `Missing` (`NotFound`) from `Corrupt` (decode/CRC/IO error).
+pub fn inspect_existing_graph(atlas_dir: &Path) -> ExistingGraphState {
+    let bin_path = atlas_dir.join(ATLAS_BIN_NAME);
+    if fs::symlink_metadata(&bin_path).is_ok() {
+        return match load_atlas_bin(&bin_path) {
+            Ok(g) => ExistingGraphState::Loaded(Box::new(g)),
+            Err(e) => ExistingGraphState::Corrupt(e),
+        };
+    }
+    let json_path = atlas_dir.join(ATLAS_JSON_NAME);
+    if fs::symlink_metadata(&json_path).is_ok() {
+        return match load_graph_json(&json_path) {
+            Ok(g) => ExistingGraphState::Loaded(Box::new(g)),
+            Err(e) => ExistingGraphState::Corrupt(e),
+        };
+    }
+    ExistingGraphState::Missing
+}
+
+/// Loads the existing graph from `atlas_dir` (`atlas.bin` preferred, fallback `graph.json`).
+pub fn load_existing_graph(atlas_dir: &Path) -> Result<AtlasGraph, String> {
+    match inspect_existing_graph(atlas_dir) {
+        ExistingGraphState::Loaded(g) => Ok(*g),
+        ExistingGraphState::Corrupt(e) => Err(e),
+        ExistingGraphState::Missing => Err(format!(
+            "no graph artifact found in {} (run `atlas build` or call `atlas_build` first)",
+            atlas_dir.display()
+        )),
+    }
+}
+
+/// Registers `out_dir` (when located inside `repo_root`, e.g. `.atlas/`) in Git's
+/// local `.git/info/exclude` (using `commondir` for linked worktrees) BEFORE creating
+/// the directory so `atlas --warm`, `atlas build`, and cold MCP reads never dirty
+/// `git status --porcelain`.
+pub fn ensure_atlas_git_exclude(repo_root: &Path, out_dir: &Path) {
+    let canonical_root = resolve_root_repo(repo_root);
+    let Some((_git_dir, common_dir)) = resolve_git_dir_fast(&canonical_root) else {
+        return;
+    };
+    let root_norm = plain_path_string(&canonical_root).replace('\\', "/");
+    let root_trimmed = root_norm.trim_end_matches('/');
+    let resolved_out = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        canonical_root.join(out_dir)
+    };
+    let out_norm = plain_path_string(&resolved_out).replace('\\', "/");
+    let out_trimmed = out_norm.trim_end_matches('/');
+
+    let rel = if cfg!(windows) {
+        let r_low = root_trimmed.to_ascii_lowercase();
+        let o_low = out_trimmed.to_ascii_lowercase();
+        if o_low.len() > r_low.len()
+            && o_low.starts_with(&r_low)
+            && out_trimmed.as_bytes().get(root_trimmed.len()) == Some(&b'/')
+        {
+            &out_trimmed[root_trimmed.len() + 1..]
+        } else {
+            return;
+        }
+    } else if let Some(suffix) = out_trimmed
+        .strip_prefix(root_trimmed)
+        .and_then(|s| s.strip_prefix('/'))
+    {
+        suffix
+    } else {
+        return;
+    };
+
+    let rel_clean = rel.trim_matches('/');
+    if rel_clean.is_empty() || rel_clean.starts_with("..") {
+        return;
+    }
+    let pattern = format!("{rel_clean}/");
+    let rooted_pattern = format!("/{rel_clean}/");
+    let bare_pattern = rel_clean.to_string();
+    let rooted_bare = format!("/{rel_clean}");
+
+    let info_dir = common_dir.join("info");
+    if fs::create_dir_all(&info_dir).is_err() {
+        return;
+    }
+    let exclude_path = info_dir.join("exclude");
+    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    let already_present = existing.lines().any(|line| {
+        let t = line.trim();
+        t == pattern || t == rooted_pattern || t == bare_pattern || t == rooted_bare
+    });
+    if already_present {
+        return;
+    }
+
+    let mut next = existing;
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&pattern);
+    next.push('\n');
+    let _ = fs::write(&exclude_path, next);
+}
+
+/// Maximum duration `build_and_save_repo` waits to acquire `<out_dir>/build.lock`.
+const BUILD_LOCK_WAIT_SECS: u64 = 120;
+
+/// Executes the full Atlas build pipeline under a unified `<out_dir>/build.lock` single-flight
+/// guard (extract -> build -> dedup -> cluster -> analytics -> shrink guard + pruned backup ->
+/// atomic save `atlas.bin` and optional `graph.json`).
 pub fn build_and_save_repo(
     repo_root: &Path,
     out_dir: &Path,
@@ -586,8 +664,36 @@ pub fn build_and_save_repo(
         return Err(format!("path is not a directory: {}", repo_root.display()));
     }
 
+    let canonical_root = resolve_root_repo(repo_root);
+    ensure_atlas_git_exclude(&canonical_root, out_dir);
+    let lock_guard =
+        BuildLockGuard::acquire_wait(out_dir, Duration::from_secs(BUILD_LOCK_WAIT_SECS))?;
+    build_and_save_repo_holding_lock(&canonical_root, out_dir, opts, &lock_guard)
+}
+
+/// Inner build pipeline called when the caller already holds `<out_dir>/build.lock`.
+pub(crate) fn build_and_save_repo_holding_lock(
+    repo_root: &Path,
+    out_dir: &Path,
+    opts: &BuildOptions,
+    _lock: &BuildLockGuard,
+) -> Result<BuildSummary, String> {
+    if repo_root.is_file() {
+        return Err(format!(
+            "'{}' is a file, not a directory: pass a repository or folder path to build",
+            repo_root.display()
+        ));
+    }
+    if !repo_root.exists() {
+        return Err(format!("path does not exist: {}", repo_root.display()));
+    }
+    if !repo_root.is_dir() {
+        return Err(format!("path is not a directory: {}", repo_root.display()));
+    }
+
     let start = Instant::now();
     let canonical_root = resolve_root_repo(repo_root);
+    ensure_atlas_git_exclude(&canonical_root, out_dir);
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("create output dir {}: {e}", out_dir.display()))?;
 
@@ -598,7 +704,20 @@ pub fn build_and_save_repo(
         .unwrap_or("repo")
         .to_string();
 
-    let prev_graph = load_existing_graph(out_dir).ok();
+    let prev_graph = match inspect_existing_graph(out_dir) {
+        ExistingGraphState::Loaded(g) => Some(*g),
+        ExistingGraphState::Missing => None,
+        ExistingGraphState::Corrupt(err) => {
+            if opts.force {
+                None
+            } else {
+                return Err(format!(
+                    "corrupt graph store in {} ({err}); refusing to overwrite without --force",
+                    out_dir.display()
+                ));
+            }
+        }
+    };
     let (units, tool_ledger, detection) =
         extract_repository_with_report(&canonical_root, opts.max_files)?;
     let file_count = detection.files.len();
@@ -706,75 +825,8 @@ impl RefreshOutcome {
     }
 }
 
-struct SingleFlightLock {
-    #[cfg(windows)]
-    _file: Option<fs::File>,
-    path: PathBuf,
-}
-
-impl SingleFlightLock {
-    fn open_exclusive_new(lock_path: &Path) -> std::io::Result<fs::File> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.share_mode(0x1);
-        }
-        opts.open(lock_path)
-    }
-
-    fn try_acquire(lock_path: &Path) -> Result<Option<Self>, String> {
-        if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create lock parent {}: {e}", parent.display()))?;
-        }
-        match Self::open_exclusive_new(lock_path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "pid={}\nts_ms={}", std::process::id(), now_ms());
-                let _ = file.flush();
-                Ok(Some(Self {
-                    #[cfg(windows)]
-                    _file: Some(file),
-                    path: lock_path.to_path_buf(),
-                }))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if !crate::build_jobs::is_lock_file_active(lock_path, SINGLE_FLIGHT_STALE_SECS) {
-                    let _ = fs::remove_file(lock_path);
-                    match Self::open_exclusive_new(lock_path) {
-                        Ok(mut file) => {
-                            let _ =
-                                writeln!(file, "pid={}\nts_ms={}", std::process::id(), now_ms());
-                            let _ = file.flush();
-                            Ok(Some(Self {
-                                #[cfg(windows)]
-                                _file: Some(file),
-                                path: lock_path.to_path_buf(),
-                            }))
-                        }
-                        Err(_) => Ok(None),
-                    }
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(e) => Err(format!("acquire lock {}: {e}", lock_path.display())),
-        }
-    }
-}
-
-impl Drop for SingleFlightLock {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        {
-            self._file = None;
-        }
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-/// Runs HEAD-move single-flight refresh. Skips work in `<1ms` if `--if-stale` and graph is fresh.
+/// Runs HEAD-move single-flight refresh using unified `<out_dir>/build.lock`.
+/// Skips work in `<1ms` if `--if-stale` and graph is fresh.
 pub fn refresh_if_stale(
     repo_root: &Path,
     out_dir: &Path,
@@ -796,13 +848,13 @@ pub fn refresh_if_stale(
         });
     }
 
-    let lock_path = out_dir.join("refresh.lock");
-    let _lock = match SingleFlightLock::try_acquire(&lock_path)? {
+    ensure_atlas_git_exclude(&canonical_root, out_dir);
+    let lock_guard = match BuildLockGuard::try_acquire(out_dir)? {
         Some(guard) => guard,
         None => {
             return Ok(RefreshOutcome {
                 skipped: true,
-                reason: "single-flight lock held by another refresh".to_string(),
+                reason: "single-flight lock held by another build".to_string(),
                 staleness,
                 node_count: 0,
                 edge_count: 0,
@@ -818,7 +870,8 @@ pub fn refresh_if_stale(
         deterministic: false,
         write_json_graph: opts.write_json_graph,
     };
-    let summary = build_and_save_repo(&canonical_root, out_dir, &build_opts)?;
+    let summary =
+        build_and_save_repo_holding_lock(&canonical_root, out_dir, &build_opts, &lock_guard)?;
     let post_stale = check_staleness(&canonical_root, &bin_path);
 
     Ok(RefreshOutcome {
@@ -974,34 +1027,25 @@ pub fn install_hooks(repo_root: &Path) -> Result<HookStatusReport, String> {
         .map_err(|e| format!("write {}: {e}", attr_path.display()))?;
 
     // Best-effort register git merge driver locally.
-    let repo_str = plain_path_string(&canonical);
-    let _ = run_with_deadline(
-        "git",
+    let _ = run_git_write(
+        &canonical,
         &[
-            "-C",
-            &repo_str,
             "config",
             "merge.atlas-rebuild.name",
             "Atlas deterministic graph rebuild driver",
         ],
-        None,
         Duration::from_secs(3),
         1024,
-        &[],
     );
-    let _ = run_with_deadline(
-        "git",
+    let _ = run_git_write(
+        &canonical,
         &[
-            "-C",
-            &repo_str,
             "config",
             "merge.atlas-rebuild.driver",
             "atlas refresh --force",
         ],
-        None,
         Duration::from_secs(3),
         1024,
-        &[],
     );
 
     Ok(hooks_status(&canonical))

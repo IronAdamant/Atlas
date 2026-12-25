@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::rust_extract::extract_rust;
 use crate::types::{Confidence, ExtractedUnit, NodeKind, RawEdge, RawNode};
 use crate::velum::crypto::sha256_hex;
 use crate::velum::privacy::{redact, PrivacyMode};
@@ -55,6 +56,7 @@ impl Extractor for CodeExtractor {
 
 /// Top-level Tier-1 code extractor entry point.
 pub fn extract_code_file(rel_path: &str, language: &str, content: &str) -> ExtractedUnit {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let norm_path = rel_path.replace('\\', "/");
     let sha = sha256_hex(content.as_bytes());
     let file_id = format!("file::{norm_path}");
@@ -138,19 +140,19 @@ pub fn extract_code_file(rel_path: &str, language: &str, content: &str) -> Extra
     }
 }
 
-struct ExtractCtx {
-    rel_path: String,
-    language: String,
-    file_id: String,
-    nodes: Vec<RawNode>,
-    edges: Vec<RawEdge>,
-    unresolved_calls: Vec<(String, String, String)>,
-    seen_nodes: HashSet<String>,
+pub(crate) struct ExtractCtx {
+    pub(crate) rel_path: String,
+    pub(crate) language: String,
+    pub(crate) file_id: String,
+    pub(crate) nodes: Vec<RawNode>,
+    pub(crate) edges: Vec<RawEdge>,
+    pub(crate) unresolved_calls: Vec<(String, String, String)>,
+    pub(crate) seen_nodes: HashSet<String>,
     /// Top-level / non-method definitions in this file (`name -> canonical_id`).
-    local_defs: HashMap<String, String>,
+    pub(crate) local_defs: HashMap<String, String>,
     /// Methods defined in this file keyed by `(owner_name, method_name) -> canonical_id`.
-    local_methods: HashMap<(String, String), String>,
-    fn_spans: Vec<(u32, u32, String)>,
+    pub(crate) local_methods: HashMap<(String, String), String>,
+    pub(crate) fn_spans: Vec<(u32, u32, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,7 +167,7 @@ enum CallExpr {
 }
 
 impl ExtractCtx {
-    fn add_symbol(
+    pub(crate) fn add_symbol(
         &mut self,
         name: &str,
         kind: NodeKind,
@@ -173,11 +175,19 @@ impl ExtractCtx {
         parent: Option<&str>,
         metadata: BTreeMap<String, String>,
     ) -> String {
-        let canonical = if let Some(p) = parent {
+        let mut canonical = if let Some(p) = parent {
             format!("{}::{}::{}::{}", self.language, self.rel_path, p, name)
         } else {
             format!("{}::{}::{}", self.language, self.rel_path, name)
         };
+        if self.seen_nodes.contains(&canonical) {
+            if let (Some(p), Some(tr)) = (parent, metadata.get("impl_trait")) {
+                canonical = format!(
+                    "{}::{}::{}::{}::{}",
+                    self.language, self.rel_path, p, tr, name
+                );
+            }
+        }
         if self.seen_nodes.insert(canonical.clone()) {
             let is_method = kind == NodeKind::Method;
             self.nodes.push(RawNode {
@@ -217,7 +227,7 @@ impl ExtractCtx {
         canonical
     }
 
-    fn add_edge(
+    pub(crate) fn add_edge(
         &mut self,
         src: &str,
         tgt: &str,
@@ -243,7 +253,7 @@ impl ExtractCtx {
         });
     }
 
-    fn record_import(&mut self, target: &str) {
+    pub(crate) fn record_import(&mut self, target: &str) {
         let clean = target.trim().trim_matches(['"', '\'', '<', '>', ';']);
         if !clean.is_empty() {
             self.unresolved_calls.push((
@@ -486,7 +496,7 @@ impl ExtractCtx {
         }
     }
 
-    fn record_line_calls(
+    pub(crate) fn record_line_calls(
         &mut self,
         caller: &str,
         masked_line: &str,
@@ -506,7 +516,7 @@ impl ExtractCtx {
         self.record_line_calls(caller, masked_line, line, None, &empty_vars, &empty_fields);
     }
 
-    fn record_unresolved_rel(&mut self, src: &str, target_name: &str, relation: &str) {
+    pub(crate) fn record_unresolved_rel(&mut self, src: &str, target_name: &str, relation: &str) {
         let clean = target_name.trim();
         if !clean.is_empty() {
             self.unresolved_calls
@@ -514,7 +524,7 @@ impl ExtractCtx {
         }
     }
 
-    fn append_node_meta_csv(&mut self, canonical_id: &str, key: &str, value: &str) {
+    pub(crate) fn append_node_meta_csv(&mut self, canonical_id: &str, key: &str, value: &str) {
         if value.is_empty() {
             return;
         }
@@ -792,7 +802,7 @@ fn mask_lines(content: &str, style: CommentStyle) -> Vec<String> {
     masked.split('\n').map(str::to_string).collect()
 }
 
-fn brace_delta(line: &str) -> i32 {
+pub(crate) fn brace_delta(line: &str) -> i32 {
     let mut d = 0i32;
     for b in line.bytes() {
         if b == b'{' {
@@ -808,11 +818,11 @@ fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
 
-fn is_ident_cont(b: u8) -> bool {
+pub(crate) fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn read_ident(s: &str) -> Option<&str> {
+pub(crate) fn read_ident(s: &str) -> Option<&str> {
     let trimmed = s.trim_start();
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() || !is_ident_start(bytes[0]) {
@@ -1193,582 +1203,10 @@ fn extract_quoted_string(line: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Rust Extractor
+// 1. Shared Block / Generic Helpers (Rust extractor lives in `rust_extract.rs`)
 // ---------------------------------------------------------------------------
 
-/// Extracts the base concrete type identifier from a Rust type annotation such as
-/// `&LedgerEngine`, `&'a mut Arc<LedgerEngine>`, `Option<Box<crate::db::Store>>`, or `Foo<T>`.
-fn extract_rust_type_ident(raw_ty: &str) -> Option<String> {
-    let mut s = raw_ty.trim();
-    loop {
-        if let Some(rest) = s.strip_prefix('&') {
-            s = rest.trim_start();
-            if s.starts_with('\'') {
-                if let Some(sp) = s.find(|c: char| c.is_ascii_whitespace()) {
-                    s = s[sp..].trim_start();
-                } else {
-                    return None;
-                }
-            }
-            if let Some(rest) = s.strip_prefix("mut ") {
-                s = rest.trim_start();
-            }
-            continue;
-        }
-        if let Some(rest) = s.strip_prefix("mut ") {
-            s = rest.trim_start();
-            continue;
-        }
-        if let Some(rest) = s.strip_prefix("dyn ") {
-            s = rest.trim_start();
-            continue;
-        }
-        if let Some(rest) = s.strip_prefix("impl ") {
-            s = rest.trim_start();
-            continue;
-        }
-        let unwrapped = [
-            "Box<", "Arc<", "Rc<", "Option<", "Mutex<", "RwLock<", "RefCell<", "Cell<", "Pin<",
-        ]
-        .iter()
-        .find_map(|prefix| s.strip_prefix(prefix));
-        if let Some(inner) = unwrapped {
-            s = inner.trim_end_matches('>').trim();
-            continue;
-        }
-        break;
-    }
-    let before_generic = s.split('<').next().unwrap_or(s).trim();
-    let before_delim = before_generic
-        .split([',', ')', ';', '=', '{'])
-        .next()
-        .unwrap_or(before_generic)
-        .trim();
-    let last_seg = before_delim
-        .rsplit("::")
-        .next()
-        .unwrap_or(before_delim)
-        .trim();
-    let ident = read_ident(last_seg)?;
-    if ident.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
-        Some(ident.to_string())
-    } else {
-        None
-    }
-}
-
-/// Parses Rust `param: Type` bindings from a function parameter list fragment.
-fn collect_rust_param_types(
-    fragment: &str,
-    current_owner: Option<&str>,
-    vars: &mut HashMap<String, String>,
-) {
-    let mut part = fragment;
-    if let Some(idx) = part.find("->") {
-        part = &part[..idx];
-    }
-    if let Some(idx) = part.find('{') {
-        part = &part[..idx];
-    }
-    if let Some(idx) = part.find("where ") {
-        part = &part[..idx];
-    }
-    if let Some(fn_pos) = part.find("fn ") {
-        if let Some(open) = part[fn_pos..].find('(') {
-            part = &part[fn_pos + open + 1..];
-        }
-    }
-    let part = part.trim_end_matches(')').trim();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    let bytes = part.as_bytes();
-    let mut segments = Vec::new();
-    for (idx, &b) in bytes.iter().enumerate() {
-        match b {
-            b'<' | b'(' | b'[' => depth += 1,
-            b'>' | b')' | b']' => depth -= 1,
-            b',' if depth == 0 => {
-                segments.push(&part[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    if start < part.len() {
-        segments.push(&part[start..]);
-    }
-    for seg in segments {
-        let seg = seg.trim();
-        let Some((lhs, rhs)) = seg.split_once(':') else {
-            continue;
-        };
-        if rhs.starts_with(':') {
-            continue;
-        }
-        let lhs_clean = lhs
-            .trim()
-            .trim_start_matches("mut ")
-            .trim_start_matches("ref ")
-            .trim();
-        let Some(var_name) = read_ident(lhs_clean) else {
-            continue;
-        };
-        if lhs_clean != var_name {
-            continue;
-        }
-        let ty_str = rhs.trim();
-        if ty_str == "Self" || ty_str == "&Self" || ty_str == "&mut Self" {
-            if let Some(owner) = current_owner {
-                vars.insert(var_name.to_string(), owner.to_string());
-            }
-        } else if let Some(ty) = extract_rust_type_ident(ty_str) {
-            vars.insert(var_name.to_string(), ty);
-        }
-    }
-}
-
-/// Parses `let [mut] x: Type = ...` or `let [mut] x = Type::new(...)` / `Type { ... }`.
-fn collect_rust_let_binding(
-    trimmed: &str,
-    current_owner: Option<&str>,
-    vars: &mut HashMap<String, String>,
-) {
-    let Some(after_let) = trimmed.strip_prefix("let ") else {
-        return;
-    };
-    let rest = after_let
-        .trim_start()
-        .strip_prefix("mut ")
-        .unwrap_or(after_let)
-        .trim_start();
-    let Some(var_name) = read_ident(rest) else {
-        return;
-    };
-    let after_var = rest[var_name.len()..].trim_start();
-    if let Some(after_colon) = after_var.strip_prefix(':') {
-        if !after_colon.starts_with(':') {
-            let ty_part = after_colon.split('=').next().unwrap_or(after_colon);
-            if ty_part.trim() == "Self" {
-                if let Some(owner) = current_owner {
-                    vars.insert(var_name.to_string(), owner.to_string());
-                }
-            } else if let Some(ty) = extract_rust_type_ident(ty_part) {
-                vars.insert(var_name.to_string(), ty);
-            }
-            return;
-        }
-    }
-    if let Some((_, rhs)) = after_var.split_once('=') {
-        let rhs = rhs.trim_start().trim_start_matches('&').trim_start();
-        let rhs = rhs.strip_prefix("mut ").unwrap_or(rhs).trim_start();
-        if let Some(head) = rhs.split(['(', '{', ';', '.']).next() {
-            let head = head.trim();
-            if head.contains("::") {
-                let segs: Vec<&str> = head
-                    .split("::")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if segs.len() >= 2 {
-                    let cand = segs[segs.len() - 2];
-                    let cand_clean = cand.split('<').next().unwrap_or(cand).trim();
-                    if cand_clean == "Self" {
-                        if let Some(owner) = current_owner {
-                            vars.insert(var_name.to_string(), owner.to_string());
-                        }
-                    } else if let Some(id) = read_ident(cand_clean) {
-                        if id.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
-                            vars.insert(var_name.to_string(), id.to_string());
-                        }
-                    }
-                }
-            } else if rhs.contains('{') {
-                if let Some(id) = read_ident(head) {
-                    if id == "Self" {
-                        if let Some(owner) = current_owner {
-                            vars.insert(var_name.to_string(), owner.to_string());
-                        }
-                    } else if id.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
-                        vars.insert(var_name.to_string(), id.to_string());
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn extract_rust(ctx: &mut ExtractCtx, content: &str) {
-    let raw_lines: Vec<&str> = content.lines().collect();
-    let masked = mask_lines(content, CommentStyle::Rust);
-    let mut brace_depth: i32 = 0;
-
-    // Active scope: (closing_depth, kind, owner_name, owner_canonical, impl_trait_opt)
-    let mut scope_stack: Vec<(i32, &str, String, String, Option<String>)> = Vec::new();
-    let mut pending_scope: Option<(i32, &str, String, String, Option<String>)> = None;
-    // Active nested function stack: (closing_depth, start_line, canonical_id, var_types)
-    let mut fn_stack: Vec<(i32, u32, String, HashMap<String, String>)> = Vec::new();
-    let mut pending_fn: Option<(i32, u32, String, HashMap<String, String>)> = None;
-    let mut pending_use: Option<String> = None;
-    let mut field_types: HashMap<(String, String), String> = HashMap::new();
-    let empty_vars: HashMap<String, String> = HashMap::new();
-
-    for (idx, mline) in masked.iter().enumerate() {
-        let line_no = (idx + 1) as u32;
-        let trimmed = mline.trim();
-        let raw_trimmed = raw_lines.get(idx).copied().unwrap_or("").trim();
-
-        // Accumulate multi-line `use crate::foo::{\n  A,\n  B,\n};`
-        if let Some(mut acc) = pending_use.take() {
-            acc.push(' ');
-            acc.push_str(raw_trimmed);
-            if raw_trimmed.contains(';') {
-                let clean = acc.trim_end_matches(';').trim();
-                for item in expand_rust_use(clean) {
-                    ctx.record_import(&item);
-                }
-            } else {
-                pending_use = Some(acc);
-            }
-            brace_depth += brace_delta(mline);
-            continue;
-        }
-
-        let current_owner: Option<String> = scope_stack
-            .iter()
-            .rev()
-            .find(|(_, kind, _, _, _)| *kind == "impl" || *kind == "trait")
-            .map(|(_, _, owner, _, _)| owner.clone());
-
-        // Complete pending multi-line `trait` / `impl` / `mod` / `struct` header once `{` arrives.
-        if let Some(ps) = pending_scope.as_ref() {
-            if brace_depth == ps.0 {
-                if trimmed.contains('{') {
-                    let ps = pending_scope.take().unwrap();
-                    if brace_delta(mline) > 0 {
-                        scope_stack.push(ps);
-                    }
-                } else if trimmed.ends_with(';') {
-                    pending_scope = None;
-                }
-            }
-        }
-
-        // Complete pending multi-line `fn` header once `{` or `;` arrives.
-        let mut consumed_pending_fn_line = false;
-        if let Some((open_d, _, _, _)) = pending_fn.as_ref() {
-            if brace_depth == *open_d {
-                if let Some(open_pos) = mline.find('{') {
-                    let (od, start_line, fid, mut vars) = pending_fn.take().unwrap();
-                    collect_rust_param_types(
-                        &mline[..open_pos],
-                        current_owner.as_deref(),
-                        &mut vars,
-                    );
-                    let after_brace = &mline[open_pos + 1..];
-                    ctx.record_line_calls(
-                        &fid,
-                        after_brace,
-                        line_no,
-                        current_owner.as_deref(),
-                        &vars,
-                        &field_types,
-                    );
-                    if brace_delta(mline) > 0 {
-                        fn_stack.push((od, start_line, fid, vars));
-                    } else {
-                        ctx.fn_spans.push((start_line, line_no, fid));
-                    }
-                    consumed_pending_fn_line = true;
-                } else if trimmed.ends_with(';') {
-                    pending_fn = None;
-                    consumed_pending_fn_line = true;
-                } else {
-                    if let Some((_, _, _, ref mut vars)) = pending_fn {
-                        collect_rust_param_types(mline, current_owner.as_deref(), vars);
-                    }
-                    consumed_pending_fn_line = true;
-                }
-            }
-        }
-
-        if !consumed_pending_fn_line {
-            // Capture struct field types when inside a `struct` scope (`pub field: Type,`).
-            if fn_stack.is_empty() {
-                if let Some((_, "struct", sname, _, _)) = scope_stack.last() {
-                    let clean_field = strip_rust_vis(trimmed);
-                    if let Some((fname, fty)) = clean_field.split_once(':') {
-                        if !fty.starts_with(':') {
-                            let fname = fname.trim();
-                            if let Some(fid_ident) = read_ident(fname) {
-                                if fid_ident == fname {
-                                    if let Some(ty) = extract_rust_type_ident(fty) {
-                                        field_types.insert((sname.clone(), fname.to_string()), ty);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // `mod foo;` / `pub mod foo {`
-            if let Some(after_mod) = strip_rust_vis(trimmed).strip_prefix("mod ") {
-                if let Some(name) = read_ident(after_mod) {
-                    let id = ctx.add_symbol(name, NodeKind::Module, line_no, None, BTreeMap::new());
-                    if trimmed.ends_with(';') {
-                        ctx.record_import(name);
-                    } else if trimmed.contains('{') {
-                        if brace_delta(mline) > 0 {
-                            scope_stack.push((brace_depth, "mod", name.to_string(), id, None));
-                        }
-                    } else {
-                        pending_scope = Some((brace_depth, "mod", name.to_string(), id, None));
-                    }
-                }
-            }
-
-            // `use crate::foo::{Bar, Baz};` (single-line or multi-line)
-            if let Some(after_use) = strip_rust_vis(raw_trimmed).strip_prefix("use ") {
-                if raw_trimmed.contains(';') {
-                    let clean = after_use.trim_end_matches(';').trim();
-                    for item in expand_rust_use(clean) {
-                        ctx.record_import(&item);
-                    }
-                } else {
-                    pending_use = Some(after_use.to_string());
-                }
-            }
-
-            let no_vis = strip_rust_vis(trimmed);
-
-            // `struct Name`
-            if let Some(rest) = no_vis.strip_prefix("struct ") {
-                if let Some(name) = read_ident(rest) {
-                    let sid =
-                        ctx.add_symbol(name, NodeKind::Struct, line_no, None, BTreeMap::new());
-                    if trimmed.contains('{') {
-                        if brace_delta(mline) > 0 {
-                            scope_stack.push((brace_depth, "struct", name.to_string(), sid, None));
-                        }
-                    } else if !trimmed.ends_with(';') && !trimmed.contains('(') {
-                        pending_scope = Some((brace_depth, "struct", name.to_string(), sid, None));
-                    }
-                }
-            } else if let Some(rest) = no_vis.strip_prefix("enum ") {
-                if let Some(name) = read_ident(rest) {
-                    ctx.add_symbol(name, NodeKind::Class, line_no, None, BTreeMap::new());
-                }
-            } else if let Some(rest) = no_vis.strip_prefix("trait ") {
-                if let Some(name) = read_ident(rest) {
-                    let id = ctx.add_symbol(name, NodeKind::Trait, line_no, None, BTreeMap::new());
-                    if let Some(inline_body) = inline_brace_body(trimmed) {
-                        for stmt in inline_body.split(';') {
-                            if let Some(fn_name) = parse_rust_fn_name(strip_rust_vis(stmt.trim())) {
-                                let mut meta = BTreeMap::new();
-                                meta.insert("owner".to_string(), name.to_string());
-                                meta.insert("trait_method".to_string(), "true".to_string());
-                                ctx.add_symbol(
-                                    fn_name,
-                                    NodeKind::Method,
-                                    line_no,
-                                    Some(name),
-                                    meta,
-                                );
-                                ctx.append_node_meta_csv(&id, "trait_methods", fn_name);
-                            }
-                        }
-                    } else if trimmed.contains('{') {
-                        if brace_delta(mline) > 0 {
-                            scope_stack.push((brace_depth, "trait", name.to_string(), id, None));
-                        }
-                    } else if !trimmed.ends_with(';') {
-                        pending_scope = Some((brace_depth, "trait", name.to_string(), id, None));
-                    }
-                }
-            } else if let Some(rest) = no_vis
-                .strip_prefix("impl ")
-                .or_else(|| no_vis.strip_prefix("impl<").map(skip_generics_after_lt))
-                .or_else(|| no_vis.strip_prefix("unsafe impl "))
-            {
-                let header = rest.split('{').next().unwrap_or(rest).trim();
-                if let Some((trait_part, for_part)) = split_word(header, " for ") {
-                    let trait_name = last_type_ident(trait_part);
-                    let type_name = last_type_ident(for_part);
-                    if !trait_name.is_empty() && !type_name.is_empty() {
-                        let type_id =
-                            ctx.local_defs.get(&type_name).cloned().unwrap_or_else(|| {
-                                ctx.add_symbol(
-                                    &type_name,
-                                    NodeKind::Struct,
-                                    line_no,
-                                    None,
-                                    BTreeMap::new(),
-                                )
-                            });
-                        ctx.append_node_meta_csv(&type_id, "implements", &trait_name);
-                        if let Some(trait_id) = ctx.local_defs.get(&trait_name).cloned() {
-                            ctx.add_edge(
-                                &type_id,
-                                &trait_id,
-                                "implements",
-                                Confidence::Extracted,
-                                line_no,
-                                "rust impl Trait for Type",
-                            );
-                        } else {
-                            ctx.record_unresolved_rel(&type_id, &trait_name, "implements");
-                        }
-                        if let Some(inline_body) = inline_brace_body(trimmed) {
-                            for fn_name in scan_inline_rust_fns(inline_body) {
-                                let mut meta = BTreeMap::new();
-                                meta.insert("owner".to_string(), type_name.clone());
-                                meta.insert("impl_for".to_string(), type_name.clone());
-                                meta.insert("impl_trait".to_string(), trait_name.clone());
-                                ctx.add_symbol(
-                                    &fn_name,
-                                    NodeKind::Method,
-                                    line_no,
-                                    Some(&type_name),
-                                    meta,
-                                );
-                            }
-                        } else if trimmed.contains('{') {
-                            if brace_delta(mline) > 0 {
-                                scope_stack.push((
-                                    brace_depth,
-                                    "impl",
-                                    type_name,
-                                    type_id,
-                                    Some(trait_name),
-                                ));
-                            }
-                        } else if !trimmed.ends_with(';') {
-                            pending_scope =
-                                Some((brace_depth, "impl", type_name, type_id, Some(trait_name)));
-                        }
-                    }
-                } else {
-                    let type_name = last_type_ident(header);
-                    if !type_name.is_empty() {
-                        let type_id =
-                            ctx.local_defs.get(&type_name).cloned().unwrap_or_else(|| {
-                                format!("rust::{}::{}", ctx.rel_path, type_name)
-                            });
-                        if let Some(inline_body) = inline_brace_body(trimmed) {
-                            for fn_name in scan_inline_rust_fns(inline_body) {
-                                let mut meta = BTreeMap::new();
-                                meta.insert("owner".to_string(), type_name.clone());
-                                meta.insert("impl_for".to_string(), type_name.clone());
-                                ctx.add_symbol(
-                                    &fn_name,
-                                    NodeKind::Method,
-                                    line_no,
-                                    Some(&type_name),
-                                    meta,
-                                );
-                            }
-                        } else if trimmed.contains('{') {
-                            if brace_delta(mline) > 0 {
-                                scope_stack.push((brace_depth, "impl", type_name, type_id, None));
-                            }
-                        } else if !trimmed.ends_with(';') {
-                            pending_scope = Some((brace_depth, "impl", type_name, type_id, None));
-                        }
-                    }
-                }
-            } else if let Some(fn_name) = parse_rust_fn_name(no_vis) {
-                let active = if fn_stack.is_empty() {
-                    scope_stack.last().cloned()
-                } else {
-                    None
-                };
-                let fid = match active {
-                    Some((_, "trait", owner, owner_id, _)) => {
-                        let mut meta = BTreeMap::new();
-                        meta.insert("owner".to_string(), owner.clone());
-                        meta.insert("trait_method".to_string(), "true".to_string());
-                        let mid =
-                            ctx.add_symbol(fn_name, NodeKind::Method, line_no, Some(&owner), meta);
-                        ctx.append_node_meta_csv(&owner_id, "trait_methods", fn_name);
-                        mid
-                    }
-                    Some((_, "impl", owner, _owner_id, impl_trait)) => {
-                        let mut meta = BTreeMap::new();
-                        meta.insert("owner".to_string(), owner.clone());
-                        meta.insert("impl_for".to_string(), owner.clone());
-                        if let Some(tr) = impl_trait {
-                            meta.insert("impl_trait".to_string(), tr);
-                        }
-                        ctx.add_symbol(fn_name, NodeKind::Method, line_no, Some(&owner), meta)
-                    }
-                    _ => {
-                        ctx.add_symbol(fn_name, NodeKind::Function, line_no, None, BTreeMap::new())
-                    }
-                };
-                let mut vars = HashMap::new();
-                collect_rust_param_types(mline, current_owner.as_deref(), &mut vars);
-                if let Some(open_pos) = mline.find('{') {
-                    let after_brace = &mline[open_pos + 1..];
-                    ctx.record_line_calls(
-                        &fid,
-                        after_brace,
-                        line_no,
-                        current_owner.as_deref(),
-                        &vars,
-                        &field_types,
-                    );
-                    if brace_delta(mline) > 0 {
-                        fn_stack.push((brace_depth, line_no, fid, vars));
-                    } else {
-                        ctx.fn_spans.push((line_no, line_no, fid));
-                    }
-                } else if !trimmed.ends_with(';') {
-                    pending_fn = Some((brace_depth, line_no, fid, vars));
-                }
-            } else {
-                if let Some((_, _, _, ref mut vars)) = fn_stack.last_mut() {
-                    collect_rust_let_binding(trimmed, current_owner.as_deref(), vars);
-                }
-                let caller = fn_stack
-                    .last()
-                    .map(|(_, _, id, _)| id.clone())
-                    .unwrap_or_else(|| ctx.file_id.clone());
-                let vars_ref = fn_stack.last().map(|(_, _, _, v)| v).unwrap_or(&empty_vars);
-                ctx.record_line_calls(
-                    &caller,
-                    mline,
-                    line_no,
-                    current_owner.as_deref(),
-                    vars_ref,
-                    &field_types,
-                );
-            }
-        }
-
-        brace_depth += brace_delta(mline);
-        while let Some((close_d, _, _, _, _)) = scope_stack.last() {
-            if brace_depth <= *close_d {
-                scope_stack.pop();
-            } else {
-                break;
-            }
-        }
-        while let Some((close_d, _, _, _)) = fn_stack.last() {
-            if brace_depth <= *close_d {
-                let (_, start_line, fid, _) = fn_stack.pop().unwrap();
-                ctx.fn_spans.push((start_line, line_no, fid));
-            } else {
-                break;
-            }
-        }
-    }
-    let last_line = masked.len().max(1) as u32;
-    while let Some((_, start_line, fid, _)) = fn_stack.pop() {
-        ctx.fn_spans.push((start_line, last_line, fid));
-    }
-}
-
-fn inline_brace_body(line: &str) -> Option<&str> {
+pub(crate) fn inline_brace_body(line: &str) -> Option<&str> {
     let open = line.find('{')?;
     let close = line.rfind('}')?;
     if close > open {
@@ -1780,65 +1218,7 @@ fn inline_brace_body(line: &str) -> Option<&str> {
     None
 }
 
-fn scan_inline_rust_fns(body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut offset = 0usize;
-    while let Some(rel) = body[offset..].find("fn ") {
-        let pos = offset + rel;
-        let before_ok = pos == 0 || !is_ident_cont(body.as_bytes()[pos - 1]);
-        if before_ok {
-            if let Some(name) = read_ident(&body[pos + 3..]) {
-                out.push(name.to_string());
-            }
-        }
-        offset = pos + 3;
-    }
-    out
-}
-
-fn strip_rust_vis(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if let Some(rest) = s.strip_prefix("pub(") {
-            if let Some(close) = rest.find(')') {
-                s = &rest[close + 1..];
-                continue;
-            }
-        }
-        if let Some(rest) = s.strip_prefix("pub ") {
-            s = rest;
-            continue;
-        }
-        if let Some(rest) = s.strip_prefix("async ") {
-            s = rest;
-            continue;
-        }
-        if let Some(rest) = s.strip_prefix("const ") {
-            if rest.trim_start().starts_with("fn ") || rest.trim_start().starts_with("unsafe ") {
-                s = rest;
-                continue;
-            }
-        }
-        if let Some(rest) = s.strip_prefix("unsafe ") {
-            if rest.trim_start().starts_with("fn ")
-                || rest.trim_start().starts_with("trait ")
-                || rest.trim_start().starts_with("impl")
-            {
-                s = rest;
-                continue;
-            }
-        }
-        break;
-    }
-    s.trim_start()
-}
-
-fn parse_rust_fn_name(no_vis: &str) -> Option<&str> {
-    let rest = no_vis.strip_prefix("fn ")?;
-    read_ident(rest)
-}
-
-fn skip_generics_after_lt(s: &str) -> &str {
+pub(crate) fn skip_generics_after_lt(s: &str) -> &str {
     let mut depth = 1i32;
     for (idx, b) in s.bytes().enumerate() {
         if b == b'<' {
@@ -1853,55 +1233,9 @@ fn skip_generics_after_lt(s: &str) -> &str {
     s.trim_start()
 }
 
-fn split_word<'a>(s: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
+pub(crate) fn split_word<'a>(s: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
     let pos = s.find(needle)?;
     Some((&s[..pos], &s[pos + needle.len()..]))
-}
-
-fn last_type_ident(s: &str) -> String {
-    let before_where = s.split(" where ").next().unwrap_or(s);
-    // Strip generics `<...>`
-    let mut clean = String::new();
-    let mut depth = 0i32;
-    for ch in before_where.chars() {
-        match ch {
-            '<' => depth += 1,
-            '>' => depth = (depth - 1).max(0),
-            _ if depth == 0 => clean.push(ch),
-            _ => {}
-        }
-    }
-    clean
-        .rsplit("::")
-        .next()
-        .and_then(|tail| read_ident(tail.trim().trim_start_matches('&')))
-        .unwrap_or("")
-        .to_string()
-}
-
-fn expand_rust_use(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if let (Some(open), Some(close)) = (raw.find('{'), raw.rfind('}')) {
-        if open < close {
-            let prefix = raw[..open].trim().trim_end_matches("::");
-            for item in raw[open + 1..close].split(',') {
-                let clean = item.split(" as ").next().unwrap_or(item).trim();
-                if clean == "self" {
-                    if !prefix.is_empty() {
-                        out.push(prefix.to_string());
-                    }
-                } else if !clean.is_empty() && clean != "*" {
-                    out.push(format!("{prefix}::{clean}"));
-                }
-            }
-            return out;
-        }
-    }
-    let single = raw.split(" as ").next().unwrap_or(raw).trim();
-    if !single.is_empty() {
-        out.push(single.to_string());
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -4560,14 +3894,14 @@ impl Hasher for FastHasher {
 
         // Non-ASCII UTF-8 inside bash variable expansion must not corrupt into mojibake
         let sh_utf8 = extract_code_file(
-            "scripts/café.sh",
+            "scripts/cafÃ©.sh",
             "bash",
-            "DIR=\"café\"\nsource \"$DIR/über_日本語.sh\"\n",
+            "DIR=\"cafÃ©\"\nsource \"$DIR/Ã¼ber_æ—¥æœ¬èªž.sh\"\n",
         );
         assert!(sh_utf8
             .unresolved_calls
             .iter()
-            .any(|(_, tgt, rel)| tgt == "café/über_日本語.sh" && rel == "imports"));
+            .any(|(_, tgt, rel)| tgt == "cafÃ©/Ã¼ber_æ—¥æœ¬èªž.sh" && rel == "imports"));
     }
 
     #[test]

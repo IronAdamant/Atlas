@@ -14,7 +14,9 @@ use crate::extract_code::Extractor;
 use crate::extract_multimodal::{extract_multimodal_file, probe_multimodal_tools};
 use crate::extract_structured::StructuredExtractor;
 use crate::mem_harness::ingest_layer0;
-use crate::scip::{decode_scip_auto, discover_and_ingest_scip, scip_to_extracted_units};
+use crate::scip::{
+    decode_scip_auto, discover_and_ingest_scip_with_warnings, scip_to_extracted_units,
+};
 use crate::types::{Confidence, ExtractedUnit, NodeKind, RawEdge, RawNode};
 use crate::velum::os_tools::ToolLedgerEntry;
 
@@ -1530,12 +1532,22 @@ pub fn extract_repository_with_report(
 ) -> Result<(Vec<ExtractedUnit>, Vec<ToolLedgerEntry>, DetectionReport), String> {
     let report = detect_corpus_report(root, max_files)?;
     let detected = &report.files;
-    let (scip_units, _scip_covered) = discover_and_ingest_scip(root)?;
+    let scip_res = discover_and_ingest_scip_with_warnings(root)?;
     let (layer0_units, _layer0_covered) = ingest_layer0(root)?;
 
     let mut tool_ledger = probe_multimodal_tools();
+    if !scip_res.warnings.is_empty() {
+        upsert_ledger(
+            &mut tool_ledger,
+            ToolLedgerEntry {
+                tool: "scip".to_string(),
+                state: crate::velum::os_tools::ToolLedgerState::Fail,
+                detail: scip_res.warnings.join("; "),
+            },
+        );
+    }
     let mut units: Vec<ExtractedUnit> = Vec::new();
-    units.extend(scip_units);
+    units.extend(scip_res.units);
     units.extend(layer0_units);
 
     let structured = StructuredExtractor;
@@ -1594,6 +1606,22 @@ pub fn extract_repository_with_report(
         }
     }
 
+    // Attach deterministic content_sha256 to file/document anchor nodes so `atlas warm`
+    // can detect junction/symlink target swaps even with identical filenames and older mtimes.
+    for u in &mut units {
+        if !u.content_sha256.is_empty() {
+            for n in &mut u.nodes {
+                if matches!(n.kind, NodeKind::File | NodeKind::Document)
+                    && n.source_file == u.source_file
+                {
+                    n.metadata
+                        .entry("content_sha256".to_string())
+                        .or_insert_with(|| u.content_sha256.clone());
+                }
+            }
+        }
+    }
+
     // Deterministic ordering prior to resolution
     units.sort_by(|a, b| {
         a.source_file
@@ -1617,14 +1645,16 @@ pub fn extract_repository_with_report(
     Ok((units, tool_ledger, report))
 }
 
-/// Reads a text source file lossily so real-world Latin-1 / Windows-1252 comments in C/C++/Java/COBOL
-/// files are decoded cleanly instead of silently dropping the entire source file.
+/// Reads a text source file lossily (stripping any leading UTF-8 BOM `\u{FEFF}`)
+/// so real-world BOM-prefixed or Latin-1/Windows-1252 files are extracted cleanly
+/// without dropping line-1 symbols.
 fn read_text_lossy(path: &Path) -> Result<String, std::io::Error> {
     let bytes = fs::read(path)?;
-    Ok(match String::from_utf8(bytes) {
+    let text = match String::from_utf8(bytes) {
         Ok(s) => s,
         Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    })
+    };
+    Ok(text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_string())
 }
 
 fn upsert_ledger(ledger: &mut Vec<ToolLedgerEntry>, entry: ToolLedgerEntry) {

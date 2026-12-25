@@ -441,7 +441,29 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(err);
     }
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
+    let mut rename_err: Option<std::io::Error> = None;
+    let mut backoff_ms = 5u64;
+    for attempt in 0..8u8 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(e) => {
+                let retryable = cfg!(windows)
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5) | Some(32)));
+                rename_err = Some(e);
+                if retryable && attempt < 7 {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(200);
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    if let Some(e) = rename_err {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
             "failed to rename '{}' to '{}': {e}",
@@ -1008,6 +1030,15 @@ pub fn save_atlas_bin(graph: &AtlasGraph, path: &Path) -> Result<(), String> {
 
 /// Load and verify an [`AtlasGraph`] from an `ATLS` binary file.
 pub fn load_atlas_bin(path: &Path) -> Result<AtlasGraph, String> {
+    crate::project_root::validate_safe_file_path(path)?;
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("failed to read atlas binary '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "failed to read atlas binary '{}': path is not a regular file",
+            path.display()
+        ));
+    }
     let bytes = fs::read(path)
         .map_err(|e| format!("failed to read atlas binary '{}': {e}", path.display()))?;
     decode_atlas_bin(&bytes)
@@ -1544,6 +1575,15 @@ pub fn save_graph_json(graph: &AtlasGraph, path: &Path) -> Result<(), String> {
 
 /// Load and parse an [`AtlasGraph`] from a canonical JSON file.
 pub fn load_graph_json(path: &Path) -> Result<AtlasGraph, String> {
+    crate::project_root::validate_safe_file_path(path)?;
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("failed to read graph JSON '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "failed to read graph JSON '{}': path is not a regular file",
+            path.display()
+        ));
+    }
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read graph JSON '{}': {e}", path.display()))?;
     let val = JsonValue::parse(&text)

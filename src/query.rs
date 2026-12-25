@@ -4,8 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::dedup::{damerau_levenshtein, jaro_winkler};
+use crate::rust_precision::{append_rust_node_fields, RustFilter};
 use crate::types::{AtlasEdge, AtlasGraph, AtlasNode, Confidence, NodeKind};
 use crate::velum::json::JsonValue;
+use crate::warm_cache::{
+    sorted_char_trigrams, sorted_trigram_jaccard, split_camel_snake_tokens, WarmSearchIndex,
+};
 
 const MAX_SHORTEST_PATHS_EVALUATED: usize = 256;
 
@@ -20,9 +24,19 @@ pub struct QuerySubgraphResult {
     pub used_fuzzy: bool,
     pub approx_chars: usize,
     pub truncated: bool,
+    /// Number of seed nodes that matched prior to budget truncation so `found` never flips
+    /// to `false` for an existing symbol solely because of tight `max_chars`.
+    pub matched_seed_count: usize,
+    /// Optional UTF-8 byte ceiling applied to per-node `rationale` fields during serialization.
+    pub rationale_max_bytes: Option<usize>,
 }
 
-fn node_to_compact_json(graph: &AtlasGraph, n: &AtlasNode, is_seed: bool) -> JsonValue {
+fn node_to_compact_json_capped(
+    graph: &AtlasGraph,
+    n: &AtlasNode,
+    is_seed: bool,
+    rationale_cap: Option<usize>,
+) -> JsonValue {
     let mut fields = vec![
         ("id", JsonValue::Int(n.id as i64)),
         ("canonical_id", JsonValue::Str(n.canonical_id.clone())),
@@ -46,8 +60,20 @@ fn node_to_compact_json(graph: &AtlasGraph, n: &AtlasNode, is_seed: bool) -> Jso
         fields.push(("is_god_node", JsonValue::Bool(true)));
     }
     if let Some(ref r) = n.rationale {
-        fields.push(("rationale", JsonValue::Str(r.clone())));
+        match rationale_cap {
+            Some(0) => {}
+            Some(cap) if r.len() > cap => {
+                fields.push((
+                    "rationale",
+                    JsonValue::Str(crate::mcp_safety::cap_utf8_string(r, cap)),
+                ));
+            }
+            _ => {
+                fields.push(("rationale", JsonValue::Str(r.clone())));
+            }
+        }
     }
+    append_rust_node_fields(n, &mut fields);
     JsonValue::object(fields)
 }
 
@@ -72,26 +98,36 @@ fn edge_to_compact_json(graph: &AtlasGraph, e: &AtlasEdge) -> Option<JsonValue> 
 impl QuerySubgraphResult {
     pub fn to_json(&self, graph: &AtlasGraph) -> JsonValue {
         let seed_set: HashSet<u32> = self.seed_ids.iter().copied().collect();
-        let found = !self.node_ids.is_empty();
+        let node_set: HashSet<u32> = self.node_ids.iter().copied().collect();
+        let found = self.matched_seed_count > 0 || !self.node_ids.is_empty();
         let nodes = JsonValue::Array(
             self.node_ids
                 .iter()
                 .filter_map(|&nid| {
                     let n = graph.nodes.get(nid as usize)?;
-                    Some(node_to_compact_json(graph, n, seed_set.contains(&n.id)))
+                    Some(node_to_compact_json_capped(
+                        graph,
+                        n,
+                        seed_set.contains(&n.id),
+                        self.rationale_max_bytes,
+                    ))
                 })
                 .collect(),
         );
 
-        let edges = JsonValue::Array(
-            self.edge_ids
-                .iter()
-                .filter_map(|&eid| {
-                    let e = graph.edges.get(eid as usize)?;
-                    edge_to_compact_json(graph, e)
-                })
-                .collect(),
-        );
+        let kept_edges: Vec<JsonValue> = self
+            .edge_ids
+            .iter()
+            .filter_map(|&eid| {
+                let e = graph.edges.get(eid as usize)?;
+                if !node_set.contains(&e.src) || !node_set.contains(&e.tgt) {
+                    return None;
+                }
+                edge_to_compact_json(graph, e)
+            })
+            .collect();
+        let kept_edge_count = kept_edges.len();
+        let edges = JsonValue::Array(kept_edges);
 
         let seeds = JsonValue::Array(
             self.seed_ids
@@ -109,7 +145,7 @@ impl QuerySubgraphResult {
             ("found", JsonValue::Bool(found)),
             ("query", JsonValue::Str(self.query.clone())),
             ("node_count", JsonValue::Int(self.node_ids.len() as i64)),
-            ("edge_count", JsonValue::Int(self.edge_ids.len() as i64)),
+            ("edge_count", JsonValue::Int(kept_edge_count as i64)),
             ("seeds", seeds),
             ("nodes", nodes),
             ("edges", edges),
@@ -261,7 +297,7 @@ fn split_query_terms(input: &str) -> Vec<String> {
             terms.push(lower_raw);
         }
         // Also split CamelCase / snake_case into sub-tokens
-        for sub in split_camel_snake(raw) {
+        for sub in split_camel_snake_tokens(raw) {
             if sub.len() >= 2 && !is_query_stopword(&sub) && seen.insert(sub.clone()) {
                 terms.push(sub);
             }
@@ -276,73 +312,13 @@ fn split_query_terms(input: &str) -> Vec<String> {
     terms
 }
 
-fn split_camel_snake(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut prev_lower = false;
-
-    for ch in s.chars() {
-        if !ch.is_alphanumeric() {
-            if !cur.is_empty() {
-                out.push(cur.to_ascii_lowercase());
-                cur.clear();
-            }
-            prev_lower = false;
-            continue;
-        }
-        if ch.is_uppercase() && prev_lower && !cur.is_empty() {
-            out.push(cur.to_ascii_lowercase());
-            cur.clear();
-        }
-        cur.push(ch);
-        prev_lower = ch.is_lowercase();
-    }
-    if !cur.is_empty() {
-        out.push(cur.to_ascii_lowercase());
-    }
-    out
-}
-
-fn char_trigrams(s: &str) -> BTreeSet<[char; 3]> {
-    let chars: Vec<char> = s.to_ascii_lowercase().chars().collect();
-    let mut set = BTreeSet::new();
-    if chars.len() >= 3 {
-        for win in chars.windows(3) {
-            set.insert([win[0], win[1], win[2]]);
-        }
-    }
-    set
-}
-
-fn trigram_jaccard(a: &BTreeSet<[char; 3]>, b: &BTreeSet<[char; 3]>) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let inter = a.intersection(b).count();
-    let union = a.len() + b.len() - inter;
-    if union == 0 {
-        0.0
-    } else {
-        inter as f64 / union as f64
-    }
-}
-
-fn node_searchable_blob(node: &AtlasNode) -> String {
-    let mut s = format!(
-        "{} {} {}",
-        node.label.to_ascii_lowercase(),
-        node.canonical_id.to_ascii_lowercase(),
-        node.source_file.to_ascii_lowercase()
-    );
-    if let Some(ref rat) = node.rationale {
-        s.push(' ');
-        s.push_str(&rat.to_ascii_lowercase());
-    }
-    s
-}
-
-fn exact_node_json_chars(graph: &AtlasGraph, node: &AtlasNode, is_seed: bool) -> usize {
-    node_to_compact_json(graph, node, is_seed)
+fn exact_node_json_chars(
+    graph: &AtlasGraph,
+    node: &AtlasNode,
+    is_seed: bool,
+    rationale_cap: Option<usize>,
+) -> usize {
+    node_to_compact_json_capped(graph, node, is_seed, rationale_cap)
         .to_json_string()
         .len()
         + 1
@@ -403,6 +379,41 @@ pub fn query_subgraph(
     max_chars: usize,
     fuzzy: bool,
 ) -> QuerySubgraphResult {
+    query_subgraph_filtered(
+        graph,
+        query,
+        max_nodes,
+        max_chars,
+        fuzzy,
+        &RustFilter::default(),
+    )
+}
+
+/// Filtered variant of [`query_subgraph`] honoring [`RustFilter`] (`include_tests`,
+/// `target_os`, `cfg_gate`, `decl_kind`).
+pub fn query_subgraph_filtered(
+    graph: &AtlasGraph,
+    query: &str,
+    max_nodes: usize,
+    max_chars: usize,
+    fuzzy: bool,
+    filter: &RustFilter,
+) -> QuerySubgraphResult {
+    let index = WarmSearchIndex::build(graph);
+    query_subgraph_indexed(graph, &index, query, max_nodes, max_chars, fuzzy, filter)
+}
+
+/// Warm-cached variant of [`query_subgraph_filtered`] reusing a precomputed [`WarmSearchIndex`]
+/// so repeated MCP/warm queries avoid re-lowercasing, re-tokenizing, and re-trigramming nodes.
+pub fn query_subgraph_indexed(
+    graph: &AtlasGraph,
+    index: &WarmSearchIndex,
+    query: &str,
+    max_nodes: usize,
+    max_chars: usize,
+    fuzzy: bool,
+    filter: &RustFilter,
+) -> QuerySubgraphResult {
     let n = graph.node_count();
     if n == 0 || max_nodes == 0 {
         return QuerySubgraphResult {
@@ -414,6 +425,8 @@ pub fn query_subgraph(
             used_fuzzy: false,
             approx_chars: 0,
             truncated: false,
+            matched_seed_count: 0,
+            rationale_max_bytes: None,
         };
     }
 
@@ -425,62 +438,136 @@ pub fn query_subgraph(
     let q_trim = query.trim();
     let q_lower = q_trim.to_ascii_lowercase();
     let terms = split_query_terms(q_trim);
-    let q_trigrams = char_trigrams(&q_lower);
+    let q_trigrams = sorted_char_trigrams(&q_lower);
 
-    let blobs: Vec<String> = graph.nodes.iter().map(node_searchable_blob).collect();
-    let node_ident_tokens: Vec<Vec<String>> = graph
-        .nodes
-        .iter()
-        .map(|nd| {
-            let mut toks = split_camel_snake(&nd.label);
-            toks.extend(split_camel_snake(&nd.source_file));
-            toks
-        })
-        .collect();
+    let blobs = &index.blobs;
+    let node_ident_tokens = &index.ident_tokens;
+    let unfiltered = filter.is_unfiltered();
+    let allowed: Vec<bool> = if unfiltered {
+        vec![true; n]
+    } else {
+        graph
+            .nodes
+            .iter()
+            .map(|nd| filter.matches_node(nd))
+            .collect()
+    };
 
-    // Compute document frequency & IDF per query term.
+    // Compute document frequency & IDF per query term using cached postings/blobs,
+    // caching per-term bitmasks (up to 64 terms) to eliminate redundant O(N) re-scans
+    // and O(N log T) binary searches in the scoring pass.
     let mut idfs = vec![1.0_f64; terms.len()];
     let mut term_best: Vec<Option<(u32, f64)>> = vec![None; terms.len()];
+    let mut token_hit_mask = vec![0u64; n];
+    let mut substr_hit_mask = vec![0u64; n];
+    let mut substr_precomputed_mask: u64 = 0;
     for (ti, term) in terms.iter().enumerate() {
-        let df = blobs.iter().filter(|b| b.contains(term.as_str())).count();
+        let bit = if ti < 64 { 1u64 << ti } else { 0 };
+        let df = if let Some(postings) = index.token_postings.get(term.as_str()) {
+            let mut count = 0usize;
+            for &nid in postings {
+                let idx = nid as usize;
+                if idx < n && allowed[idx] {
+                    count += 1;
+                    token_hit_mask[idx] |= bit;
+                }
+            }
+            count
+        } else {
+            let mut count = 0usize;
+            for (i, b) in blobs.iter().enumerate() {
+                if allowed[i] && b.contains(term.as_str()) {
+                    count += 1;
+                    substr_hit_mask[i] |= bit;
+                }
+            }
+            substr_precomputed_mask |= bit;
+            count
+        };
         idfs[ti] = ((n as f64 + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
+    }
+
+    // Precompute trigram candidates via inverted postings so non-overlapping nodes cost O(1).
+    let mut trigram_candidate = vec![false; n];
+    for tri in &q_trigrams {
+        if let Some(postings) = index.trigram_postings.get(tri) {
+            for &nid in postings {
+                let idx = nid as usize;
+                if idx < n && allowed[idx] {
+                    trigram_candidate[idx] = true;
+                }
+            }
+        }
     }
 
     let mut scores = vec![0.0_f64; n];
     let mut term_matched_any = vec![false; terms.len()];
+    let mut has_strong_exact = false;
+    let q_lower_precomputed_bit = terms
+        .iter()
+        .position(|t| t == &q_lower)
+        .filter(|&ti| ti < 64 && (substr_precomputed_mask & (1u64 << ti)) != 0)
+        .map(|ti| 1u64 << ti);
 
     if q_trim.is_empty() {
-        // Empty query returns highest-centrality / god-node overview.
         for (i, nd) in graph.nodes.iter().enumerate() {
+            if !allowed[i] {
+                continue;
+            }
             scores[i] = nd.centrality * 10.0
                 + (graph.degree(i as u32) as f64) * 0.25
                 + if nd.is_god_node { 5.0 } else { 0.0 };
         }
     } else {
-        for (i, nd) in graph.nodes.iter().enumerate() {
+        for i in 0..n {
+            if !allowed[i] {
+                continue;
+            }
             let blob = &blobs[i];
-            let lbl_lower = nd.label.to_ascii_lowercase();
-            let cid_lower = nd.canonical_id.to_ascii_lowercase();
+            let lbl_lower = &index.labels_lower[i];
+            let cid_lower = &index.canonicals_lower[i];
+            let tok_bits = token_hit_mask[i];
+            let sub_bits = substr_hit_mask[i];
 
             let mut exact_bonus = 0.0_f64;
-            if cid_lower == q_lower || lbl_lower == q_lower {
-                exact_bonus += 15.0;
-            } else if lbl_lower.contains(&q_lower) || cid_lower.contains(&q_lower) {
-                exact_bonus += 6.0;
+            let q_in_blob = match q_lower_precomputed_bit {
+                Some(bit) => (sub_bits & bit) != 0,
+                None => blob.contains(&q_lower),
+            };
+            if q_in_blob {
+                if *cid_lower == q_lower || *lbl_lower == q_lower {
+                    exact_bonus += 15.0;
+                    has_strong_exact = true;
+                } else if lbl_lower.contains(&q_lower) || cid_lower.contains(&q_lower) {
+                    exact_bonus += 6.0;
+                }
             }
 
             let mut matched_terms = 0usize;
             let mut idf_sum = 0.0_f64;
             for (ti, term) in terms.iter().enumerate() {
-                let token_hit = node_ident_tokens[i].iter().any(|t| t == term);
-                let substr_hit = blob.contains(term.as_str());
-                if token_hit || substr_hit {
+                let (token_hit, substr_hit) = if ti < 64 {
+                    let bit = 1u64 << ti;
+                    let th = (tok_bits & bit) != 0;
+                    let sh = if th {
+                        true
+                    } else if (substr_precomputed_mask & bit) != 0 {
+                        (sub_bits & bit) != 0
+                    } else {
+                        blob.contains(term.as_str())
+                    };
+                    (th, sh)
+                } else {
+                    let th = node_ident_tokens[i].binary_search(term).is_ok();
+                    (th, th || blob.contains(term.as_str()))
+                };
+                if substr_hit {
                     term_matched_any[ti] = true;
                     matched_terms += 1;
                     let w = if token_hit { 1.35 } else { 1.0 };
                     let contrib = idfs[ti] * w;
                     idf_sum += contrib;
-                    let term_score = contrib + if lbl_lower == *term { 8.0 } else { 0.0 };
+                    let term_score = contrib + if *lbl_lower == *term { 8.0 } else { 0.0 };
                     let replace = match term_best[ti] {
                         None => true,
                         Some((prev_id, prev_s)) => {
@@ -501,8 +588,11 @@ pub fn query_subgraph(
                 c * c
             };
 
-            let node_tri = char_trigrams(&lbl_lower);
-            let tri_sim = trigram_jaccard(&q_trigrams, &node_tri);
+            let tri_sim = if trigram_candidate[i] {
+                sorted_trigram_jaccard(&q_trigrams, &index.label_trigrams[i])
+            } else {
+                0.0
+            };
 
             let total = exact_bonus + idf_sum * cov_sq + tri_sim * 3.5;
             if total > 0.0 {
@@ -512,6 +602,7 @@ pub fn query_subgraph(
     }
 
     // Gated fuzzy fallback when enabled and exact/trigram hits are missing or incomplete.
+    // Skip full-graph fuzzy work when an exact symbol/canonical match already satisfied all terms.
     let mut used_fuzzy = false;
     let exact_hit_count = scores.iter().filter(|&&s| s >= 1.5).count();
     let has_unmatched_term = terms
@@ -519,7 +610,10 @@ pub fn query_subgraph(
         .enumerate()
         .any(|(ti, t)| t.chars().count() >= 3 && !term_matched_any[ti]);
 
-    if fuzzy && !q_trim.is_empty() && (exact_hit_count < 3 || has_unmatched_term) {
+    if fuzzy
+        && !q_trim.is_empty()
+        && ((!has_strong_exact && exact_hit_count < 3) || has_unmatched_term)
+    {
         let mut fuzzy_terms: Vec<(usize, &str)> = terms
             .iter()
             .enumerate()
@@ -532,15 +626,39 @@ pub fn query_subgraph(
             fuzzy_terms.push((0, q_lower.as_str()));
         }
 
-        for (i, nd) in graph.nodes.iter().enumerate() {
-            let lbl_lower = nd.label.to_ascii_lowercase();
+        // On large graphs (>2048 nodes), pre-filter fuzzy candidates to nodes sharing at least
+        // one trigram with any fuzzy term (avoids O(N*T*K) edit-distance matrix allocations).
+        let use_tri_gate = n > 2048;
+        let mut fuzzy_tri_hit = if use_tri_gate {
+            let mut flags = vec![false; n];
+            for &(_, qterm) in &fuzzy_terms {
+                for tri in sorted_char_trigrams(qterm) {
+                    if let Some(postings) = index.trigram_postings.get(&tri) {
+                        for &nid in postings {
+                            let idx = nid as usize;
+                            if idx < n && allowed[idx] {
+                                flags[idx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            flags
+        } else {
+            Vec::new()
+        };
+
+        for i in 0..n {
+            if !allowed[i] || (use_tri_gate && !fuzzy_tri_hit[i]) {
+                continue;
+            }
+            let lbl_lower = &index.labels_lower[i];
             let mut fuzzy_boost = 0.0_f64;
             for &(ti, qterm) in &fuzzy_terms {
                 let qlen = qterm.chars().count();
                 let max_edit = if qlen <= 5 { 1 } else { 2 };
 
                 let mut best_sim = 0.0_f64;
-                // Check full label and identifier sub-tokens
                 for cand in std::iter::once(lbl_lower.as_str())
                     .chain(node_ident_tokens[i].iter().map(String::as_str))
                 {
@@ -549,6 +667,9 @@ pub fn query_subgraph(
                         continue;
                     }
                     let jw = jaro_winkler(qterm, cand);
+                    if jw < 0.60 && qlen > 5 {
+                        continue;
+                    }
                     let dl = damerau_levenshtein(qterm, cand);
                     if jw >= 0.80 || dl <= max_edit {
                         let dl_sim = 1.0 - (dl as f64 / qlen.max(clen) as f64);
@@ -578,6 +699,7 @@ pub fn query_subgraph(
                 scores[i] += fuzzy_boost;
             }
         }
+        fuzzy_tri_hit.clear();
     }
 
     // Select seed nodes with per-term seed guarantee!
@@ -636,6 +758,8 @@ pub fn query_subgraph(
             used_fuzzy,
             approx_chars: 0,
             truncated: false,
+            matched_seed_count: 0,
+            rationale_max_bytes: None,
         };
     }
 
@@ -681,7 +805,7 @@ pub fn query_subgraph(
                 continue;
             };
             let v = if edge.src == u { edge.tgt } else { edge.src };
-            if v == u {
+            if v == u || !allowed[v as usize] {
                 continue;
             }
             let prio = edge_display_priority(graph, edge) as f64 * 0.25;
@@ -732,6 +856,14 @@ pub fn query_subgraph(
         + blocked_hubs.iter().map(|s| s.len() + 3).sum::<usize>()
         + if blocked_hubs.is_empty() { 0 } else { 32 };
 
+    // Cap oversized per-node rationale strings under tight budgets so a single huge
+    // rationale cannot evict the seed node (`AT-P2-13`).
+    let initial_rationale_cap = if char_budget < usize::MAX {
+        Some((char_budget / 4).clamp(48, 512))
+    } else {
+        None
+    };
+
     // Seed-protected budget packing (`max_nodes`, `max_chars`) using actual compact JSON sizes.
     let mut selected_nodes: Vec<u32> = Vec::new();
     let mut selected_set: HashSet<u32> = HashSet::new();
@@ -745,12 +877,18 @@ pub fn query_subgraph(
         }
         let is_seed = seed_set.contains(&nid);
         let node = &graph.nodes[nid as usize];
+        if let (Some(cap), Some(ref rat)) = (initial_rationale_cap, &node.rationale) {
+            if rat.len() > cap {
+                truncated = true;
+            }
+        }
         let seed_entry_cost = if is_seed {
             node.canonical_id.len() + 3
         } else {
             0
         };
-        let node_cost = exact_node_json_chars(graph, node, is_seed) + seed_entry_cost;
+        let node_cost =
+            exact_node_json_chars(graph, node, is_seed, initial_rationale_cap) + seed_entry_cost;
         let projected = approx_chars + node_cost;
         if projected > char_budget && !selected_nodes.is_empty() {
             truncated = true;
@@ -762,13 +900,18 @@ pub fn query_subgraph(
         approx_chars = projected;
     }
 
-    // Compute induced subgraph edges between selected nodes, prioritizing real code/SQL/COBOL edges over doc links.
-    let mut all_edge_ids: Vec<u32> = graph
-        .edges
-        .iter()
-        .filter(|e| selected_set.contains(&e.src) && selected_set.contains(&e.tgt))
-        .map(|e| e.id)
-        .collect();
+    // Compute induced subgraph edges between selected nodes via CSR out-edges (O(selected * deg)
+    // instead of scanning all |E| edges in large graphs), prioritizing real code/SQL/COBOL edges.
+    let mut all_edge_ids: Vec<u32> = Vec::new();
+    for &src_id in &selected_nodes {
+        for &eid in graph.out_edge_ids(src_id) {
+            if let Some(edge) = graph.edges.get(eid as usize) {
+                if selected_set.contains(&edge.tgt) {
+                    all_edge_ids.push(eid);
+                }
+            }
+        }
+    }
     all_edge_ids.sort_by(|&a, &b| {
         let ea = &graph.edges[a as usize];
         let eb = &graph.edges[b as usize];
@@ -791,6 +934,7 @@ pub fn query_subgraph(
         approx_chars += edge_cost;
     }
 
+    let matched_seed_count = seed_ids.len();
     let kept_seeds: Vec<u32> = seed_ids
         .into_iter()
         .filter(|id| selected_set.contains(id))
@@ -805,6 +949,8 @@ pub fn query_subgraph(
         used_fuzzy,
         approx_chars: 0,
         truncated,
+        matched_seed_count,
+        rationale_max_bytes: initial_rationale_cap,
     };
 
     // Final exact verification pass against compact JSON length so `max_chars` is strictly respected.
@@ -815,6 +961,27 @@ pub fn query_subgraph(
             if actual <= char_budget {
                 break;
             }
+            if let Some(cap) = result.rationale_max_bytes {
+                let any_long = result.node_ids.iter().any(|&nid| {
+                    graph
+                        .nodes
+                        .get(nid as usize)
+                        .and_then(|nd| nd.rationale.as_ref())
+                        .is_some_and(|r| !r.is_empty())
+                });
+                if cap > 0 && any_long {
+                    let next_cap = if cap > 128 {
+                        128
+                    } else if cap > 48 {
+                        48
+                    } else {
+                        0
+                    };
+                    result.rationale_max_bytes = Some(next_cap);
+                    result.truncated = true;
+                    continue;
+                }
+            }
             if !result.edge_ids.is_empty() {
                 result.edge_ids.pop();
                 result.truncated = true;
@@ -824,14 +991,22 @@ pub fn query_subgraph(
             } else if result.node_ids.len() > 1 {
                 if let Some(removed) = result.node_ids.pop() {
                     result.seed_ids.retain(|&id| id != removed);
+                    result.edge_ids.retain(|&eid| {
+                        graph
+                            .edges
+                            .get(eid as usize)
+                            .is_some_and(|e| e.src != removed && e.tgt != removed)
+                    });
                 }
                 result.truncated = true;
             } else if !result.seed_ids.is_empty() {
                 result.seed_ids.clear();
                 result.truncated = true;
             } else if !result.node_ids.is_empty() {
-                // Budget is smaller than even one full node entry: drop it so serialized JSON stays <= max_chars.
+                // Budget is smaller than even one full node entry: drop it so serialized JSON stays <= max_chars
+                // while keeping `found: true` (via `matched_seed_count`) and zero dangling edges.
                 result.node_ids.clear();
+                result.edge_ids.clear();
                 result.truncated = true;
             } else {
                 result.truncated = true;
@@ -1149,7 +1324,19 @@ pub fn shortest_path(
 /// Produce a structured architectural explanation of a concept/symbol, enriched with
 /// community context, incoming/outgoing relationships, hyperedges, and attached memories.
 pub fn explain_concept(graph: &AtlasGraph, query: &str, attached_memories: &[String]) -> JsonValue {
-    let Some(anchor_id) = resolve_single_node(graph, query) else {
+    explain_concept_filtered(graph, query, attached_memories, &RustFilter::default())
+}
+
+/// Filtered variant of [`explain_concept`] honoring [`RustFilter`] (`include_tests`,
+/// `target_os`, `cfg_gate`, `decl_kind`) when resolving the concept and listing callers/callees.
+pub fn explain_concept_filtered(
+    graph: &AtlasGraph,
+    query: &str,
+    attached_memories: &[String],
+    filter: &RustFilter,
+) -> JsonValue {
+    let anchor_opt = resolve_single_node_filtered(graph, query, filter);
+    let Some(anchor_id) = anchor_opt else {
         return JsonValue::object(vec![
             ("found", JsonValue::Bool(false)),
             ("query", JsonValue::Str(query.to_string())),
@@ -1193,6 +1380,9 @@ pub fn explain_concept(graph: &AtlasGraph, query: &str, attached_memories: &[Str
     for &eid in graph.out_edge_ids(anchor_id) {
         if let Some(edge) = graph.edges.get(eid as usize) {
             if let Some(tgt) = graph.nodes.get(edge.tgt as usize) {
+                if !filter.matches_node(tgt) {
+                    continue;
+                }
                 outgoing_by_rel
                     .entry(edge.relation.clone())
                     .or_default()
@@ -1217,6 +1407,9 @@ pub fn explain_concept(graph: &AtlasGraph, query: &str, attached_memories: &[Str
     for &eid in graph.in_edge_ids(anchor_id) {
         if let Some(edge) = graph.edges.get(eid as usize) {
             if let Some(src) = graph.nodes.get(edge.src as usize) {
+                if !filter.matches_node(src) {
+                    continue;
+                }
                 incoming_by_rel
                     .entry(edge.relation.clone())
                     .or_default()
@@ -1268,7 +1461,7 @@ pub fn explain_concept(graph: &AtlasGraph, query: &str, attached_memories: &[Str
             .collect(),
     );
 
-    JsonValue::object(vec![
+    let mut fields = vec![
         (
             "attached_memories",
             JsonValue::Array(
@@ -1303,7 +1496,59 @@ pub fn explain_concept(graph: &AtlasGraph, query: &str, attached_memories: &[Str
         ("repo", JsonValue::Str(node.repo.clone())),
         ("source_file", JsonValue::Str(node.source_file.clone())),
         ("source_line", JsonValue::Int(node.source_line as i64)),
-    ])
+    ];
+    append_rust_node_fields(node, &mut fields);
+    JsonValue::object(fields)
+}
+
+fn resolve_single_node_filtered(
+    graph: &AtlasGraph,
+    query: &str,
+    filter: &RustFilter,
+) -> Option<u32> {
+    if filter.is_unfiltered() {
+        return resolve_single_node(graph, query);
+    }
+    let q = query.trim();
+    if q.is_empty() || graph.nodes.is_empty() {
+        return None;
+    }
+    if let Some(&id) = graph.id_to_idx.get(q) {
+        if filter.matches_node(&graph.nodes[id as usize]) {
+            return Some(id);
+        }
+    }
+    let ql = q.to_ascii_lowercase();
+    if let Some(node) = graph
+        .nodes
+        .iter()
+        .find(|n| filter.matches_node(n) && n.canonical_id.to_ascii_lowercase() == ql)
+    {
+        return Some(node.id);
+    }
+    if let Some(node) = graph
+        .nodes
+        .iter()
+        .find(|n| filter.matches_node(n) && n.label == q)
+    {
+        return Some(node.id);
+    }
+    if let Some(node) = graph
+        .nodes
+        .iter()
+        .find(|n| filter.matches_node(n) && n.label.to_ascii_lowercase() == ql)
+    {
+        return Some(node.id);
+    }
+    let suffix = format!("::{ql}");
+    if let Some(node) = graph
+        .nodes
+        .iter()
+        .find(|n| filter.matches_node(n) && n.canonical_id.to_ascii_lowercase().ends_with(&suffix))
+    {
+        return Some(node.id);
+    }
+    resolve_single_node(graph, query).filter(|&id| filter.matches_node(&graph.nodes[id as usize]))
 }
 
 #[cfg(test)]

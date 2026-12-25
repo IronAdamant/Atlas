@@ -42,8 +42,8 @@ fn embedded_velum_copy_matches_expected_sha256_stamp() {
 
     assert_eq!(
         entries.len(),
-        32,
-        "expected 32 .rs files in src/velum (mod.rs + 31 velum core modules)"
+        38,
+        "expected 38 .rs files in src/velum (mod.rs + 37 velum core modules)"
     );
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));

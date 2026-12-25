@@ -386,7 +386,8 @@ fn json_get_either<'a>(val: &'a JsonValue, snake: &str, camel: &str) -> Option<&
 
 /// Decodes a SCIP JSON export (e.g. `scip print --json`).
 pub fn decode_scip_json(input: &str) -> Result<ScipIndex, String> {
-    let root = JsonValue::parse(input).map_err(|e| format!("SCIP JSON parse error: {e}"))?;
+    let clean = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let root = JsonValue::parse(clean).map_err(|e| format!("SCIP JSON parse error: {e}"))?;
     let mut index = ScipIndex::default();
 
     if let Some(meta) = root.get("metadata") {
@@ -541,9 +542,10 @@ fn parse_json_symbol_info(s: &JsonValue) -> ScipSymbolInfo {
 
 /// Auto-detects JSON vs binary protobuf SCIP payload and decodes it.
 pub fn decode_scip_auto(bytes: &[u8]) -> Result<ScipIndex, String> {
-    let trimmed = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let trimmed = clean.iter().copied().find(|b| !b.is_ascii_whitespace());
     if trimmed == Some(b'{') {
-        let text = std::str::from_utf8(bytes)
+        let text = std::str::from_utf8(clean)
             .map_err(|_| "SCIP JSON file is not valid UTF-8".to_string())?;
         decode_scip_json(text)
     } else {
@@ -905,28 +907,66 @@ fn make_scip_rel_edge(src: &str, tgt: &str, relation: &str, rel_path: &str) -> R
     }
 }
 
+/// Structured output of confined SCIP discovery (units, covered files, non-fatal warnings).
+#[derive(Debug, Default)]
+pub struct ScipDiscovery {
+    pub units: Vec<ExtractedUnit>,
+    pub covered: HashSet<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Discovers SCIP files (`index.scip`, `scip.json`, `.scip/*.scip`) under `root`
 /// and returns `(units, covered_relative_paths)`.
 pub fn discover_and_ingest_scip(
     root: &Path,
 ) -> Result<(Vec<ExtractedUnit>, HashSet<String>), String> {
+    let found = discover_and_ingest_scip_with_warnings(root)?;
+    Ok((found.units, found.covered))
+}
+
+/// Discovers SCIP files strictly confined inside `root` (refusing symlinks/NTFS junctions,
+/// respecting `.gitignore`/`.atlasignore`/`.atlasrc`, enforcing `MAX_MULTIMODAL_BYTES`),
+/// and converts per-file SCIP read/parse errors into non-fatal warnings.
+pub fn discover_and_ingest_scip_with_warnings(root: &Path) -> Result<ScipDiscovery, String> {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return Ok(ScipDiscovery::default());
+    };
     let mut candidates = Vec::new();
     for name in ["index.scip", "index.scip.json", "scip.json"] {
+        if crate::detect::is_path_ignored(&canon_root, name) {
+            continue;
+        }
         let p = root.join(name);
-        if p.is_file() {
-            candidates.push(p);
+        if let Some(safe_file) = crate::path_guards::confined_file_under(root, &canon_root, &p) {
+            candidates.push((name.to_string(), safe_file));
         }
     }
     let scip_dir = root.join(".scip");
-    if scip_dir.is_dir() {
-        if let Ok(rd) = fs::read_dir(&scip_dir) {
-            let mut sub: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-            sub.sort();
-            for p in sub {
-                if p.is_file() {
-                    let s = p.to_string_lossy().to_ascii_lowercase();
-                    if s.ends_with(".scip") || s.ends_with(".scip.json") || s.ends_with(".json") {
-                        candidates.push(p);
+    if !crate::detect::is_path_ignored(&canon_root, ".scip") {
+        if let Some(safe_dir) = crate::path_guards::confined_dir_under(root, &canon_root, &scip_dir)
+        {
+            if let Ok(rd) = fs::read_dir(&safe_dir) {
+                let mut sub: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+                sub.sort();
+                for p in sub {
+                    let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let rel = format!(".scip/{fname}");
+                    if crate::detect::is_path_ignored(&canon_root, &rel) {
+                        continue;
+                    }
+                    let lower = fname.to_ascii_lowercase();
+                    if !(lower.ends_with(".scip")
+                        || lower.ends_with(".scip.json")
+                        || lower.ends_with(".json"))
+                    {
+                        continue;
+                    }
+                    if let Some(safe_file) =
+                        crate::path_guards::confined_file_under(&safe_dir, &canon_root, &p)
+                    {
+                        candidates.push((rel, safe_file));
                     }
                 }
             }
@@ -935,10 +975,25 @@ pub fn discover_and_ingest_scip(
 
     let mut all_units = Vec::new();
     let mut covered = HashSet::new();
-    for path in candidates {
-        let bytes = fs::read(&path)
-            .map_err(|e| format!("failed reading SCIP index {}: {e}", path.display()))?;
-        let index = decode_scip_auto(&bytes)?;
+    let mut warnings = Vec::new();
+    for (rel, path) in candidates {
+        let bytes = match crate::path_guards::read_bounded_bytes(
+            &path,
+            crate::detect::MAX_MULTIMODAL_BYTES,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                warnings.push(format!("skipping SCIP file '{rel}': {e}"));
+                continue;
+            }
+        };
+        let index = match decode_scip_auto(&bytes) {
+            Ok(idx) => idx,
+            Err(e) => {
+                warnings.push(format!("skipping malformed SCIP file '{rel}': {e}"));
+                continue;
+            }
+        };
         let units = scip_to_extracted_units(&index);
         for u in &units {
             covered.insert(u.source_file.clone());
@@ -946,7 +1001,11 @@ pub fn discover_and_ingest_scip(
         all_units.extend(units);
     }
 
-    Ok((all_units, covered))
+    Ok(ScipDiscovery {
+        units: all_units,
+        covered,
+        warnings,
+    })
 }
 
 #[cfg(test)]

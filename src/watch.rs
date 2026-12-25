@@ -18,6 +18,11 @@ use crate::types::now_ms;
 use crate::velum::crypto::id_hex;
 use crate::velum::json::JsonValue;
 
+/// Maximum bounded poll interval for `atlas watch --poll-ms` (5 seconds).
+pub const MAX_WATCH_POLL_MS: u64 = 5_000;
+/// Maximum bounded debounce delay for `atlas watch --debounce-ms` (30 seconds).
+pub const MAX_WATCH_DEBOUNCE_MS: u64 = 30_000;
+
 /// Configuration for the strictly opt-in debounced watch loop.
 #[derive(Debug, Clone)]
 pub struct WatchConfig {
@@ -85,20 +90,44 @@ impl InodeSafeLock {
                 .map_err(|e| format!("create lock dir {}: {e}", parent.display()))?;
         }
         let token = id_hex(16);
-        let mut file = OpenOptions::new()
+        let mut file = match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(lock_path)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    format!(
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Reclaim stale lockfiles owned by dead/corrupt PIDs (`AT-P2-11`),
+                // while never evicting a live watcher solely due to uptime.
+                if crate::build_lock::is_lock_file_active(lock_path, u64::MAX) {
+                    return Err(format!(
                         "watch lockfile already active at {} (another `atlas watch` is running)",
                         lock_path.display()
-                    )
-                } else {
-                    format!("create watch lockfile {}: {e}", lock_path.display())
+                    ));
                 }
-            })?;
+                let _ = fs::remove_file(lock_path);
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(lock_path)
+                    .map_err(|e2| {
+                        if e2.kind() == std::io::ErrorKind::AlreadyExists {
+                            format!(
+                                "watch lockfile already active at {} (another `atlas watch` is running)",
+                                lock_path.display()
+                            )
+                        } else {
+                            format!("create watch lockfile {}: {e2}", lock_path.display())
+                        }
+                    })?
+            }
+            Err(e) => {
+                return Err(format!(
+                    "create watch lockfile {}: {e}",
+                    lock_path.display()
+                ));
+            }
+        };
 
         writeln!(
             file,
@@ -205,8 +234,8 @@ pub fn watch_repo(
         drained_events: 0,
     };
 
-    let debounce = Duration::from_millis(cfg.debounce_ms.max(10));
-    let poll_interval = Duration::from_millis(cfg.poll_interval_ms.max(10));
+    let debounce = Duration::from_millis(cfg.debounce_ms.clamp(10, MAX_WATCH_DEBOUNCE_MS));
+    let poll_interval = Duration::from_millis(cfg.poll_interval_ms.clamp(10, MAX_WATCH_POLL_MS));
 
     while !shutdown.load(Ordering::Relaxed) {
         if let Some(max) = cfg.max_cycles {
@@ -273,7 +302,16 @@ pub fn watch_repo(
                 break;
             }
         }
-        thread::sleep(poll_interval);
+        let sleep_deadline = Instant::now() + poll_interval;
+        while !shutdown.load(Ordering::Relaxed) {
+            let Some(remaining) = sleep_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
     }
 
     Ok(report)

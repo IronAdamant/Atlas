@@ -6,9 +6,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::detect::plain_path_string;
+use crate::git_exec::run_git_readonly;
+use crate::rust_precision::{append_rust_node_fields, RustFilter};
 use crate::types::{AtlasEdge, AtlasGraph, AtlasNode, DiffImpactReport, NodeKind};
 use crate::velum::json::JsonValue;
-use crate::velum::os_tools::run_with_deadline;
 
 fn is_override_relation(rel: &str) -> bool {
     matches!(
@@ -114,6 +115,17 @@ pub fn try_cross_impact(
     target_nodes: &[String],
     max_hops: usize,
 ) -> Result<JsonValue, String> {
+    try_cross_impact_filtered(graph, target_nodes, max_hops, &RustFilter::default())
+}
+
+/// Filtered variant of [`try_cross_impact`] honoring [`RustFilter`] (`include_tests`,
+/// `target_os`, `cfg_gate`, `decl_kind`) across propagated callers and dependents.
+pub fn try_cross_impact_filtered(
+    graph: &AtlasGraph,
+    target_nodes: &[String],
+    max_hops: usize,
+    filter: &RustFilter,
+) -> Result<JsonValue, String> {
     let (seeds, unknown) = resolve_target_nodes_checked(graph, target_nodes);
     if !unknown.is_empty() {
         return Err(format!(
@@ -124,17 +136,37 @@ pub fn try_cross_impact(
     if seeds.is_empty() {
         return Err("no targets provided".to_string());
     }
-    Ok(cross_impact_from_seeds(graph, &seeds, max_hops))
+    let filtered_seeds: Vec<u32> = seeds
+        .iter()
+        .copied()
+        .filter(|&id| filter.matches_node(&graph.nodes[id as usize]))
+        .collect();
+    let active_seeds = if filtered_seeds.is_empty() {
+        seeds
+    } else {
+        filtered_seeds
+    };
+    Ok(cross_impact_from_seeds(
+        graph,
+        &active_seeds,
+        max_hops,
+        filter,
+    ))
 }
 
 /// Compute cross-modal (code <-> SQL <-> Terraform <-> Markdown/ADR <-> COBOL) and cross-repo
 /// blast radius with bidirectional method-override propagation (`implements`/`dispatches_to`/`inherits`).
 pub fn cross_impact(graph: &AtlasGraph, target_nodes: &[String], max_hops: usize) -> JsonValue {
     let (seeds, _) = resolve_target_nodes_checked(graph, target_nodes);
-    cross_impact_from_seeds(graph, &seeds, max_hops)
+    cross_impact_from_seeds(graph, &seeds, max_hops, &RustFilter::default())
 }
 
-fn cross_impact_from_seeds(graph: &AtlasGraph, seeds: &[u32], max_hops: usize) -> JsonValue {
+fn cross_impact_from_seeds(
+    graph: &AtlasGraph,
+    seeds: &[u32],
+    max_hops: usize,
+    filter: &RustFilter,
+) -> JsonValue {
     let mut visited_hop: HashMap<u32, usize> = HashMap::new();
     let mut queue: VecDeque<(u32, usize)> = VecDeque::new();
 
@@ -158,6 +190,9 @@ fn cross_impact_from_seeds(graph: &AtlasGraph, seeds: &[u32], max_hops: usize) -
             let Some(caller) = graph.nodes.get(edge.src as usize) else {
                 continue;
             };
+            if !filter.matches_node(caller) {
+                continue;
+            }
             if is_cross_modal_edge(caller, src_node) {
                 cross_modal_links.insert((
                     caller.canonical_id.clone(),
@@ -192,6 +227,9 @@ fn cross_impact_from_seeds(graph: &AtlasGraph, seeds: &[u32], max_hops: usize) -
             let Some(callee) = graph.nodes.get(edge.tgt as usize) else {
                 continue;
             };
+            if !filter.matches_node(callee) {
+                continue;
+            }
             let cm = is_cross_modal_edge(src_node, callee);
             let cr = is_cross_repo_edge(src_node, callee, edge);
             let ov = is_override_relation(&edge.relation);
@@ -255,7 +293,7 @@ fn cross_impact_from_seeds(graph: &AtlasGraph, seeds: &[u32], max_hops: usize) -
             .iter()
             .map(|&(nid, hop)| {
                 let nd = &graph.nodes[nid as usize];
-                JsonValue::object(vec![
+                let mut fields = vec![
                     ("canonical_id", JsonValue::Str(nd.canonical_id.clone())),
                     ("hop", JsonValue::Int(hop as i64)),
                     ("is_god_node", JsonValue::Bool(nd.is_god_node)),
@@ -263,7 +301,9 @@ fn cross_impact_from_seeds(graph: &AtlasGraph, seeds: &[u32], max_hops: usize) -
                     ("label", JsonValue::Str(nd.label.clone())),
                     ("repo", JsonValue::Str(nd.repo.clone())),
                     ("source_file", JsonValue::Str(nd.source_file.clone())),
-                ])
+                ];
+                append_rust_node_fields(nd, &mut fields);
+                JsonValue::object(fields)
             })
             .collect(),
     );
@@ -344,6 +384,25 @@ pub fn diff_impact_for_files(
     changed_files: &[String],
     prev_graph: Option<&AtlasGraph>,
 ) -> DiffImpactReport {
+    diff_impact_for_files_filtered(
+        graph,
+        base_ref,
+        head_ref,
+        changed_files,
+        prev_graph,
+        &RustFilter::default(),
+    )
+}
+
+/// Filtered variant of [`diff_impact_for_files`] honoring [`RustFilter`].
+pub fn diff_impact_for_files_filtered(
+    graph: &AtlasGraph,
+    base_ref: &str,
+    head_ref: &str,
+    changed_files: &[String],
+    prev_graph: Option<&AtlasGraph>,
+    filter: &RustFilter,
+) -> DiffImpactReport {
     let norm_changed: Vec<String> = {
         let mut set: BTreeSet<String> = BTreeSet::new();
         for f in changed_files {
@@ -359,7 +418,7 @@ pub fn diff_impact_for_files(
     // 1. Directly changed nodes in those files.
     let mut direct_nodes: BTreeSet<u32> = BTreeSet::new();
     for node in &graph.nodes {
-        if node.source_file.is_empty() {
+        if node.source_file.is_empty() || !filter.matches_node(node) {
             continue;
         }
         let nf = normalize_rel_path(&node.source_file);
@@ -378,6 +437,9 @@ pub fn diff_impact_for_files(
         for &eid in graph.in_edge_ids(uid) {
             if let Some(edge) = graph.edges.get(eid as usize) {
                 if let Some(src) = graph.nodes.get(edge.src as usize) {
+                    if !filter.matches_node(src) {
+                        continue;
+                    }
                     affected_ids.insert(edge.src);
                     if is_cross_modal_edge(src, u_node) {
                         cross_modal_set.insert((
@@ -399,6 +461,9 @@ pub fn diff_impact_for_files(
         for &eid in graph.out_edge_ids(uid) {
             if let Some(edge) = graph.edges.get(eid as usize) {
                 if let Some(tgt) = graph.nodes.get(edge.tgt as usize) {
+                    if !filter.matches_node(tgt) {
+                        continue;
+                    }
                     if is_override_relation(&edge.relation) {
                         affected_ids.insert(edge.tgt);
                     }
@@ -578,21 +643,17 @@ pub fn resolve_commit(repo_root: &Path, what: &str, name: &str) -> Result<String
     }
     let root_str = plain_path_string(repo_root);
     let peeled = format!("{name}^{{commit}}");
-    let out = run_with_deadline(
-        "git",
+    let out = run_git_readonly(
+        repo_root,
         &[
-            "-C",
-            &root_str,
             "rev-parse",
             "--verify",
             "--quiet",
             "--end-of-options",
             &peeled,
         ],
-        None,
         Duration::from_secs(10),
         4096,
-        &[],
     )
     .map_err(|e| format!("could not run git rev-parse: {e}"))?;
     let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -621,12 +682,10 @@ pub fn resolve_commit_range(
     })
 }
 
-fn git_changed_files(root_str: &str, revisions: &[&str]) -> Result<Vec<u8>, String> {
+fn git_changed_files(repo_root: &Path, revisions: &[&str]) -> Result<Vec<u8>, String> {
     // No external diff program and no text conversion: this command only lists names, and it
     // must not start a program a repository's own configuration names.
     let mut args: Vec<&str> = vec![
-        "-C",
-        root_str,
         "diff",
         "--no-ext-diff",
         "--no-textconv",
@@ -636,15 +695,8 @@ fn git_changed_files(root_str: &str, revisions: &[&str]) -> Result<Vec<u8>, Stri
     ];
     args.extend_from_slice(revisions);
     args.push("--");
-    let out = run_with_deadline(
-        "git",
-        &args,
-        None,
-        Duration::from_secs(15),
-        4 * 1024 * 1024,
-        &[],
-    )
-    .map_err(|e| format!("could not run git diff: {e}"))?;
+    let out = run_git_readonly(repo_root, &args, Duration::from_secs(15), 4 * 1024 * 1024)
+        .map_err(|e| format!("could not run git diff: {e}"))?;
     if out.exit_code != 0 || out.timed_out {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -659,13 +711,23 @@ pub fn diff_impact_between(
     range: &CommitRange,
     prev_graph: Option<&AtlasGraph>,
 ) -> Result<DiffImpactReport, String> {
-    let root_str = plain_path_string(repo_root);
+    diff_impact_between_filtered(graph, repo_root, range, prev_graph, &RustFilter::default())
+}
+
+/// Filtered variant of [`diff_impact_between`] honoring [`RustFilter`].
+pub fn diff_impact_between_filtered(
+    graph: &AtlasGraph,
+    repo_root: &Path,
+    range: &CommitRange,
+    prev_graph: Option<&AtlasGraph>,
+    filter: &RustFilter,
+) -> Result<DiffImpactReport, String> {
     // Only the commit ids `rev-parse` printed reach `git diff`, never a caller's text.
     let three_dot = format!("{}...{}", range.base_commit, range.head_commit);
-    let stdout_bytes = match git_changed_files(&root_str, &[&three_dot]) {
+    let stdout_bytes = match git_changed_files(repo_root, &[&three_dot]) {
         Ok(bytes) => bytes,
         // The two commits share no ancestor: compare them directly.
-        Err(_) => git_changed_files(&root_str, &[&range.base_commit, &range.head_commit]).map_err(
+        Err(_) => git_changed_files(repo_root, &[&range.base_commit, &range.head_commit]).map_err(
             |stderr| {
                 format!(
                     "git diff failed for {}..{}: {stderr}",
@@ -681,12 +743,13 @@ pub fn diff_impact_between(
         .filter(|l| !l.is_empty())
         .collect();
 
-    Ok(diff_impact_for_files(
+    Ok(diff_impact_for_files_filtered(
         graph,
         &range.base_ref,
         &range.head_ref,
         &changed_files,
         prev_graph,
+        filter,
     ))
 }
 
@@ -700,6 +763,19 @@ pub fn diff_impact(
 ) -> Result<DiffImpactReport, String> {
     let range = resolve_commit_range(repo_root, base_ref, head_ref)?;
     diff_impact_between(graph, repo_root, &range, prev_graph)
+}
+
+/// Filtered variant of [`diff_impact`] honoring [`RustFilter`].
+pub fn diff_impact_filtered(
+    graph: &AtlasGraph,
+    repo_root: &Path,
+    base_ref: &str,
+    head_ref: &str,
+    prev_graph: Option<&AtlasGraph>,
+    filter: &RustFilter,
+) -> Result<DiffImpactReport, String> {
+    let range = resolve_commit_range(repo_root, base_ref, head_ref)?;
+    diff_impact_between_filtered(graph, repo_root, &range, prev_graph, filter)
 }
 
 #[cfg(test)]
@@ -906,10 +982,9 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("atlas-git-diff-test-{}", id_hex(6)));
         fs::create_dir_all(dir.join("src")).unwrap();
-        let dstr = dir.to_str().unwrap();
 
         let git_ok = |args: &[&str]| {
-            let out = run_with_deadline("git", args, None, Duration::from_secs(10), 65536, &[])
+            let out = crate::git_exec::run_git_write(&dir, args, Duration::from_secs(10), 65536)
                 .expect("git spawn");
             assert_eq!(
                 out.exit_code,
@@ -920,20 +995,20 @@ mod tests {
             );
         };
 
-        git_ok(&["-C", dstr, "init"]);
-        git_ok(&["-C", dstr, "config", "user.email", "atlas@example.com"]);
-        git_ok(&["-C", dstr, "config", "user.name", "Atlas Test"]);
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "atlas@example.com"]);
+        git_ok(&["config", "user.name", "Atlas Test"]);
         fs::write(dir.join("src/auth.rs"), "pub fn verify() {}\n").unwrap();
-        git_ok(&["-C", dstr, "add", "."]);
-        git_ok(&["-C", dstr, "commit", "-m", "initial"]);
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "initial"]);
 
         fs::write(
             dir.join("src/auth.rs"),
             "pub fn verify() { /* updated */ }\n",
         )
         .unwrap();
-        git_ok(&["-C", dstr, "add", "."]);
-        git_ok(&["-C", dstr, "commit", "-m", "update auth"]);
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "update auth"]);
 
         let g = build_graph(
             "local-git",

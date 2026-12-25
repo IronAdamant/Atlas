@@ -1,8 +1,8 @@
 //! Command-line interface for `atlas`.
 //!
-//! Subcommands: `build`, `refresh`, `query`, `path`, `explain`, `communities`, `god-nodes`,
-//! `surprises`, `questions`, `cross-impact`, `diff-impact`, `global`, `prs`, `export`,
-//! `hook`, `watch`, `ready`, `mcp`, `version`, `help`.
+//! Subcommands: `build`, `refresh`, `warm`, `query`, `path`, `explain`, `communities`,
+//! `god-nodes`, `surprises`, `questions`, `cross-impact`, `diff-impact`, `global`, `prs`,
+//! `export`, `hook`, `watch`, `ready`, `mcp`, `version`, `help`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,8 +11,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::analytics::{find_surprising_connections, generate_questions};
-use crate::build_jobs::{is_build_lock_active, read_build_state, record_completed_build};
-use crate::detect::{plain_path_string, resolve_root_repo};
+use crate::build_jobs::record_completed_build;
+use crate::detect::plain_path_string;
 use crate::export_formats::{
     export_cypher, export_graphml, export_json_canvas, export_obsidian, export_svg,
 };
@@ -25,20 +25,27 @@ use crate::global::{
     save_global_graph,
 };
 use crate::hooks::{
-    build_and_save_repo, check_behind_head, check_staleness, count_commits_behind,
-    format_iso8601_utc, hooks_status, install_hooks, load_existing_graph, refresh_if_stale,
-    resolve_atlas_dir, uninstall_hooks, BuildOptions, RefreshOptions, ATLAS_BIN_NAME,
+    build_and_save_repo, check_staleness, hooks_status, install_hooks, load_existing_graph,
+    refresh_if_stale, resolve_atlas_dir, uninstall_hooks, BuildOptions, RefreshOptions,
+    ATLAS_BIN_NAME,
 };
-use crate::impact::{diff_impact, try_cross_impact};
-use crate::mcp::{is_mem_harness_mode, run_mcp_server};
+use crate::impact::{diff_impact_filtered, try_cross_impact_filtered};
+use crate::mcp::run_mcp_server_with_options;
+use crate::mcp_safety::{parse_cli_opt_usize_flag, parse_cli_u64_flag, parse_cli_usize_flag};
 use crate::mem_harness::read_learning_overlay;
+use crate::path_guards::validate_cli_out_path;
+use crate::project_root::{refuse_file_target, resolve_project_root, validate_safe_file_path};
 use crate::prs::{analyze_pr_conflicts, PrFiles};
-use crate::query::{explain_concept, query_subgraph, shortest_path};
+use crate::query::{explain_concept_filtered, query_subgraph_filtered, shortest_path};
+pub use crate::ready::build_ready_json;
+use crate::ready::{build_ready_json_for_canonical, build_ready_json_with_options};
+use crate::rust_precision::RustFilter;
 use crate::types::AtlasGraph;
 use crate::velum::json::JsonValue;
 use crate::velum::mcp::Access;
-use crate::velum::os_tools::{probe_binary, ToolLedgerEntry};
-use crate::watch::{watch_repo, WatchConfig};
+use crate::velum::root::validate_root_path;
+use crate::warm::{error_warm_json, run_warm_cli, WarmOptions, DEFAULT_WAIT_MS, MAX_WARM_WAIT_MS};
+use crate::watch::{watch_repo, WatchConfig, MAX_WATCH_DEBOUNCE_MS, MAX_WATCH_POLL_MS};
 
 /// Executes any single export format or `all`, returning the list of written file paths.
 pub fn run_export_format(
@@ -47,6 +54,8 @@ pub fn run_export_format(
     out_dir: &Path,
     format: &str,
 ) -> Result<Vec<PathBuf>, String> {
+    let safe_out = validate_cli_out_path(out_dir)?;
+    let out_dir = safe_out.as_path();
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("create export dir {}: {e}", out_dir.display()))?;
 
@@ -156,224 +165,33 @@ pub fn run_export_format(
     Ok(written)
 }
 
-/// Builds the `atlas ready --json` readiness payload including HEAD-move staleness,
-/// `built_at_ms`, `head_moved_at_ms`, and external `tool_ledger`.
-pub fn build_ready_json(repo_root: &Path) -> JsonValue {
-    let canonical = resolve_root_repo(repo_root);
-    let atlas_dir = resolve_atlas_dir(&canonical);
-    let bin_path = atlas_dir.join(ATLAS_BIN_NAME);
-    let staleness = check_staleness(&canonical, &bin_path);
-    let hooks = hooks_status(&canonical);
-
-    let mut ledger: Vec<JsonValue> = Vec::new();
-    let loaded_graph = load_existing_graph(&atlas_dir).ok();
-    if let Some(ref g) = loaded_graph {
-        for entry in &g.tool_ledger {
-            ledger.push(entry.to_json());
-        }
-    }
-    for bin_name in ["git", "pdftotext", "cypher-shell", "redis-cli"] {
-        let already = loaded_graph
-            .as_ref()
-            .map(|g| g.tool_ledger.iter().any(|e| e.tool == bin_name))
-            .unwrap_or(false);
-        if !already {
-            let state = probe_binary(bin_name);
-            let entry = ToolLedgerEntry {
-                tool: bin_name.to_string(),
-                state,
-                detail: format!("PATH probe: {}", state.as_str()),
-            };
-            ledger.push(entry.to_json());
-        }
-    }
-
-    let built_at_ms = loaded_graph
-        .as_ref()
-        .map(|g| g.built_at_ms)
-        .filter(|&v| v > 0)
-        .or(staleness.built_at_ms);
-
-    let analysed_at = built_at_ms.map(format_iso8601_utc);
-    let analysed_commit = loaded_graph.as_ref().and_then(|g| g.head_sha.clone());
-    let behind_info = loaded_graph
-        .as_ref()
-        .and_then(|g| check_behind_head(&canonical, g));
-    let behind_commits: Option<i64> = match (&behind_info, &analysed_commit) {
-        (Some(info), _) => info.behind_commits,
-        (None, Some(sha)) => count_commits_behind(&canonical, sha),
-        (None, None) => None,
-    };
-    let is_stale = staleness.stale || behind_info.is_some();
-
-    let build_state = read_build_state(&atlas_dir);
-    let is_building = is_build_lock_active(&atlas_dir)
-        || build_state
-            .as_ref()
-            .map(|s| s.state == "running")
-            .unwrap_or(false);
-    let build_failed = !is_building
-        && build_state
-            .as_ref()
-            .map(|s| s.state == "failed")
-            .unwrap_or(false);
-
-    let root_display = plain_path_string(&canonical);
-    let atlas_dir_display = plain_path_string(&atlas_dir);
-    let (c1_state, c1_fix, fix_shell) = if is_building {
-        (
-            "building",
-            Some("wait for the running build to finish and call atlas_build".to_string()),
-            None,
-        )
-    } else if !staleness.graph_exists && build_failed {
-        (
-            "failed",
-            Some("call atlas_build to try again".to_string()),
-            Some(format!("atlas build {root_display}")),
-        )
-    } else if !staleness.graph_exists {
-        (
-            "missing",
-            Some("call atlas_build (any atlas read tool also starts the build)".to_string()),
-            Some(format!("atlas build {root_display}")),
-        )
-    } else if is_stale {
-        (
-            "stale",
-            Some("call atlas_build or run atlas refresh --if-stale".to_string()),
-            Some(format!("atlas refresh --if-stale {root_display}")),
-        )
-    } else {
-        ("ready", None, None)
-    };
-
-    let c1_summary = if is_building {
-        "build in progress".to_string()
-    } else if !staleness.graph_exists && build_failed {
-        let err = build_state
-            .as_ref()
-            .and_then(|s| s.error.as_deref())
-            .unwrap_or("build failed");
-        format!("last build failed: {err}")
-    } else if let Some(ref g) = loaded_graph {
-        format!(
-            "{} ({} nodes, {} edges, {} communities)",
-            staleness.reason,
-            g.node_count(),
-            g.edge_count(),
-            g.communities.len()
-        )
-    } else {
-        staleness.reason.clone()
-    };
-
-    let mut entries = vec![
-        ("ready", JsonValue::Bool(staleness.graph_exists)),
-        ("state", JsonValue::Str(c1_state.to_string())),
-        ("summary", JsonValue::Str(c1_summary)),
-        (
-            "fix",
-            match c1_fix {
-                Some(f) => JsonValue::Str(f),
-                None => JsonValue::Null,
-            },
-        ),
-        (
-            "fix_shell",
-            match fix_shell {
-                Some(f) => JsonValue::Str(f),
-                None => JsonValue::Null,
-            },
-        ),
-        (
-            "version",
-            JsonValue::Str(env!("CARGO_PKG_VERSION").to_string()),
-        ),
-        ("repo_root", JsonValue::Str(root_display)),
-        ("atlas_dir", JsonValue::Str(atlas_dir_display)),
-        ("stale", JsonValue::Bool(is_stale)),
-        ("staleness_reason", JsonValue::Str(staleness.reason)),
-        (
-            "behind_commits",
-            match behind_commits {
-                Some(v) => JsonValue::Int(v),
-                None => JsonValue::Null,
-            },
-        ),
-        (
-            "analysed_at",
-            match analysed_at {
-                Some(s) => JsonValue::Str(s),
-                None => JsonValue::Null,
-            },
-        ),
-        (
-            "analysed_commit",
-            match analysed_commit {
-                Some(s) => JsonValue::Str(s),
-                None => JsonValue::Null,
-            },
-        ),
-        (
-            "built_at_ms",
-            match built_at_ms {
-                Some(v) => JsonValue::Int(v),
-                None => JsonValue::Null,
-            },
-        ),
-        (
-            "head_moved_at_ms",
-            match staleness.head_moved_at_ms {
-                Some(v) => JsonValue::Int(v),
-                None => JsonValue::Null,
-            },
-        ),
-        (
-            "check_duration_us",
-            JsonValue::Int(staleness.check_duration_us as i64),
-        ),
-        ("mem_harness_mode", JsonValue::Bool(is_mem_harness_mode())),
-        ("hooks", hooks.to_json()),
-        ("tool_ledger", JsonValue::Array(ledger)),
-    ];
-
-    if is_building || build_failed {
-        let (b_state, elapsed, est_secs, err) = match &build_state {
-            Some(st) => (
-                if is_building {
-                    "running"
-                } else {
-                    st.state.as_str()
-                },
-                st.elapsed_seconds(),
-                st.estimate.seconds,
-                st.error.clone(),
-            ),
-            None => ("running", 0, 1, None),
-        };
-        entries.push((
-            "build",
-            JsonValue::object(vec![
-                ("state", JsonValue::Str(b_state.to_string())),
-                ("elapsed_seconds", JsonValue::Int(elapsed as i64)),
-                ("estimate_seconds", JsonValue::Int(est_secs as i64)),
-                (
-                    "error",
-                    match err {
-                        Some(e) => JsonValue::Str(e),
-                        None => JsonValue::Null,
-                    },
-                ),
-            ]),
-        ));
-    }
-
-    JsonValue::object(entries)
-}
-
 fn default_repo() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn raw_repo_from_args(args: &[String], positional: Option<&String>) -> PathBuf {
+    flag_value(args, "--project-root")
+        .or_else(|| flag_value(args, "--repo"))
+        .or_else(|| positional.cloned())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_repo)
+}
+
+fn resolve_dir_target(raw: &Path, allow_home_root: bool, action: &str) -> Result<PathBuf, String> {
+    validate_root_path(raw, allow_home_root).map_err(|e| e.to_string())?;
+    refuse_file_target(raw, action)?;
+    require_dir_target(raw, action)?;
+    resolve_project_root(raw, allow_home_root)
+}
+
+fn rust_filter_from_cli(args: &[String]) -> RustFilter {
+    let include_tests = !has_flag(args, "--exclude-tests");
+    RustFilter {
+        include_tests,
+        decl_kind: flag_value(args, "--decl-kind").map(|s| s.to_ascii_lowercase()),
+        target_os: flag_value(args, "--target-os").map(|s| s.to_ascii_lowercase()),
+        cfg_gate: flag_value(args, "--cfg-gate").map(|s| s.to_ascii_lowercase()),
+    }
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -460,8 +278,8 @@ fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
     out
 }
 
-fn load_repo_graph(repo: &Path) -> Result<(PathBuf, AtlasGraph), String> {
-    let canonical = resolve_root_repo(repo);
+fn load_repo_graph(repo: &Path, allow_home_root: bool) -> Result<(PathBuf, AtlasGraph), String> {
+    let canonical = resolve_project_root(repo, allow_home_root)?;
     let graph = load_existing_graph(&resolve_atlas_dir(&canonical))?;
     Ok((canonical, graph))
 }
@@ -471,25 +289,26 @@ fn print_help() {
         "atlas {} — Zero-dependency pure-std Rust multi-modal & cross-repo knowledge graph engine\n\n\
 USAGE:\n  atlas <command> [options]\n  atlas <command> --help\n\n\
 COMMANDS:\n  \
-build [dir] [--out <dir>] [--max-files <n>] [--exclude-hubs] [--force] [--json-graph] [--json]\n  \
-refresh [dir] [--if-stale] [--force] [--out <dir>] [--json-graph] [--json]\n  \
-query <query> [--repo <dir>] [--max-nodes <n>] [--max-chars <n>] [--no-fuzzy] [--json]\n  \
-path <source> <target> [--repo <dir>] [--max-depth <n>] [--json]\n  \
-explain <query> [--repo <dir>] [--json]\n  \
-communities [--repo <dir>] [--limit <n>] [--json]\n  \
-god-nodes [--repo <dir>] [--limit <n>] [--json]\n  \
-surprises [--repo <dir>] [--limit <n>] [--json]\n  \
-questions [--repo <dir>] [--limit <n>] [--json]\n  \
-cross-impact <target...> [--repo <dir>] [--max-hops <n>] [--json]\n  \
-diff-impact [--base <ref>] [--head <ref>] [--repo <dir>] [--json]\n  \
+build [dir] [--project-root <dir>] [--allow-home-root] [--warm] [--out <dir>] [--max-files <n>] [--exclude-hubs] [--force] [--json-graph] [--json]\n  \
+refresh [dir] [--project-root <dir>] [--allow-home-root] [--warm] [--if-stale] [--force] [--out <dir>] [--json-graph] [--json]\n  \
+warm [dir] [--project-root <dir>] [--allow-home-root] [--out <dir>] [--wait-ms <n>] [--background] [--max-files <n>] [--force] [--json]\n  \
+query <query> [--project-root <dir>] [--max-nodes <n>] [--max-chars <n>] [--no-fuzzy] [--exclude-tests] [--target-os <os>] [--cfg-gate <g>] [--decl-kind <k>] [--json]\n  \
+path <source> <target> [--project-root <dir>] [--max-depth <n>] [--json]\n  \
+explain <query> [--project-root <dir>] [--exclude-tests] [--target-os <os>] [--json]\n  \
+communities [--project-root <dir>] [--limit <n>] [--json]\n  \
+god-nodes [--project-root <dir>] [--limit <n>] [--json]\n  \
+surprises [--project-root <dir>] [--limit <n>] [--json]\n  \
+questions [--project-root <dir>] [--limit <n>] [--json]\n  \
+cross-impact <target...> [--project-root <dir>] [--max-hops <n>] [--exclude-tests] [--target-os <os>] [--json]\n  \
+diff-impact [--base <ref>] [--head <ref>] [--project-root <dir>] [--exclude-tests] [--target-os <os>] [--json]\n  \
 global build <repo...> [--out <path>] [--json]\n  \
 global query <query> [--repo-filter <name>] [--limit <n>] [--graph <path>] [--json]\n  \
-prs --input <prs.json> [--repo <dir>] [--json]\n  \
-export --format report|html|gfy1|callflow|tree|wiki|obsidian|canvas|graphml|svg|cypher|all [--repo <dir>] [--out <dir>] [--json]\n  \
-hook install|uninstall|status [--repo <dir>] [--json]\n  \
-watch [dir] [--out <dir>] [--debounce-ms <n>] [--poll-ms <n>] [--max-cycles <n>] [--json]\n  \
-ready [--repo <dir>] [--json]\n  \
-mcp [--repo <dir>] [--readonly] [--http <addr>]\n  \
+prs --input <prs.json> [--project-root <dir>] [--json]\n  \
+export --format report|html|gfy1|callflow|tree|wiki|obsidian|canvas|graphml|svg|cypher|all [--project-root <dir>] [--out <dir>] [--json]\n  \
+hook install|uninstall|status [--project-root <dir>] [--json]\n  \
+watch [dir] [--project-root <dir>] [--out <dir>] [--debounce-ms <n>] [--poll-ms <n>] [--max-cycles <n>] [--json]\n  \
+ready [--project-root <dir>] [--allow-home-root] [--json]\n  \
+mcp [--project-root <dir>] [--allow-home-root] [--readonly] [--http <addr>]\n  \
 version | help [command]",
         env!("CARGO_PKG_VERSION")
     );
@@ -514,14 +333,29 @@ Options:\n  \
             "Usage: atlas refresh [dir] [options]\n\n\
 Rebuild the graph if HEAD moved since the last build.\n\n\
 Options:\n  \
---repo <dir>       Repository or folder to refresh (default: current directory)\n  \
---if-stale         Skip rebuild if HEAD has not moved since the last build\n  \
---force            Overwrite even if the new graph shrinks sharply\n  \
---out <dir>        Explicit store directory\n  \
---max-files <n>    Maximum files to index (default: 10000)\n  \
---exclude-hubs     Exclude high-degree hubs during clustering\n  \
---json-graph       Also write graph.json alongside atlas.bin\n  \
---json             Print refresh outcome as JSON"
+--project-root <dir>  Repository or folder to refresh (alias: --repo)\n  \
+--allow-home-root     Allow $HOME or filesystem root explicitly\n  \
+--warm                Run fast incremental mtime/git-status warm refresh\n  \
+--if-stale            Skip rebuild if HEAD has not moved since the last build\n  \
+--force               Overwrite even if the new graph shrinks sharply\n  \
+--out <dir>           Explicit store directory\n  \
+--max-files <n>       Maximum files to index (default: 10000)\n  \
+--exclude-hubs        Exclude high-degree hubs during clustering\n  \
+--json-graph          Also write graph.json alongside atlas.bin\n  \
+--json                Print refresh outcome as JSON"
+        }
+        "warm" => {
+            "Usage: atlas warm [dir] [options]\n\n\
+Fast incremental mtime / git-status / git-diff refresh or non-blocking background warm-up.\n\n\
+Options:\n  \
+--project-root <dir>  Repository or folder to warm (alias: --repo)\n  \
+--allow-home-root     Allow $HOME or filesystem root explicitly\n  \
+--out <dir>           Explicit store directory\n  \
+--wait-ms <n>         Bounded wait in ms before detaching (default: 5000)\n  \
+--background          Start background warm-up immediately without blocking\n  \
+--max-files <n>       Maximum files to index (default: 10000)\n  \
+--force               Overwrite even if the new graph shrinks sharply\n  \
+--json                Print warm outcome as JSON"
         }
         "query" => {
             "Usage: atlas query <query> [--repo <dir>] [--max-nodes <n>] [--max-chars <n>] [--no-fuzzy] [--json]\n\n\
@@ -653,6 +487,16 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 1;
     }
 
+    if cmd == "ready" {
+        return match cmd_ready(rest) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("atlas error: {e}");
+                1
+            }
+        };
+    }
+
     let res: Result<(), String> = match cmd {
         "version" | "--version" | "-V" => {
             reject_unknown_flags("version", rest, &[], &[]).map(|()| {
@@ -661,6 +505,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         "build" => cmd_build(rest),
         "refresh" => cmd_refresh(rest),
+        "warm" | "--warm" => cmd_warm(rest),
         "query" => cmd_query(rest),
         "path" => cmd_path(rest),
         "explain" => cmd_explain(rest),
@@ -675,7 +520,6 @@ pub fn run_cli(args: &[String]) -> i32 {
         "export" => cmd_export(rest),
         "hook" => cmd_hook(rest),
         "watch" => cmd_watch(rest),
-        "ready" => cmd_ready(rest),
         "mcp" => cmd_mcp(rest),
         other => Err(format!("unknown subcommand '{other}' (run `atlas help`)")),
     };
@@ -693,8 +537,17 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     reject_unknown_flags(
         "build",
         args,
-        &["--out", "--max-files", "--repo"],
         &[
+            "--out",
+            "--max-files",
+            "--repo",
+            "--project-root",
+            "--wait-ms",
+        ],
+        &[
+            "--allow-home-root",
+            "--warm",
+            "--background",
             "--exclude-hubs",
             "--force",
             "--deterministic",
@@ -702,19 +555,27 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--json",
         ],
     )?;
-    let pos = positional_args(args, &["--out", "--max-files", "--repo"]);
-    let repo = flag_value(args, "--repo")
-        .or_else(|| pos.first().cloned())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    require_dir_target(&repo, "build")?;
-    let canonical = resolve_root_repo(&repo);
-    let out_dir = flag_value(args, "--out")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_atlas_dir(&canonical));
-    let max_files = flag_value(args, "--max-files")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(10_000);
+    if has_flag(args, "--warm") {
+        return cmd_warm(args);
+    }
+    let pos = positional_args(
+        args,
+        &[
+            "--out",
+            "--max-files",
+            "--repo",
+            "--project-root",
+            "--wait-ms",
+        ],
+    );
+    let allow_home = has_flag(args, "--allow-home-root");
+    let repo = raw_repo_from_args(args, pos.first());
+    let canonical = resolve_dir_target(&repo, allow_home, "build")?;
+    let out_dir = match flag_value(args, "--out") {
+        Some(p) => validate_cli_out_path(Path::new(&p))?,
+        None => resolve_atlas_dir(&canonical),
+    };
+    let max_files = parse_cli_usize_flag(flag_value(args, "--max-files"), "--max-files", 10_000)?;
     let opts = BuildOptions {
         max_files,
         exclude_hubs: has_flag(args, "--exclude-hubs"),
@@ -749,6 +610,82 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_warm(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags(
+        "warm",
+        args,
+        &[
+            "--out",
+            "--max-files",
+            "--repo",
+            "--project-root",
+            "--wait-ms",
+        ],
+        &[
+            "--allow-home-root",
+            "--warm",
+            "--if-stale",
+            "--background",
+            "--exclude-hubs",
+            "--deterministic",
+            "--json-graph",
+            "--force",
+            "--json",
+        ],
+    )?;
+    let pos = positional_args(
+        args,
+        &[
+            "--out",
+            "--max-files",
+            "--repo",
+            "--project-root",
+            "--wait-ms",
+        ],
+    );
+    let allow_home = has_flag(args, "--allow-home-root");
+    let repo = raw_repo_from_args(args, pos.first());
+    let canonical = resolve_dir_target(&repo, allow_home, "warm")?;
+    let out_dir = match flag_value(args, "--out") {
+        Some(p) => validate_cli_out_path(Path::new(&p))?,
+        None => resolve_atlas_dir(&canonical),
+    };
+    let opts = WarmOptions {
+        wait_ms: parse_cli_u64_flag(flag_value(args, "--wait-ms"), "--wait-ms", DEFAULT_WAIT_MS)?
+            .min(MAX_WARM_WAIT_MS),
+        background: has_flag(args, "--background"),
+        force: has_flag(args, "--force"),
+        max_files: parse_cli_usize_flag(flag_value(args, "--max-files"), "--max-files", 10_000)?,
+        allow_home_root: allow_home,
+    };
+    let json = match run_warm_cli(&canonical, &out_dir, &opts) {
+        Ok(val) => val,
+        Err(err) => {
+            if has_flag(args, "--json") {
+                println!(
+                    "{}",
+                    error_warm_json(&canonical, &out_dir, &err).to_json_string()
+                );
+            }
+            return Err(err);
+        }
+    };
+    if has_flag(args, "--json") {
+        println!("{}", json.to_json_string());
+    } else {
+        let status = json
+            .get("status")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("ready");
+        let health = json
+            .get("health")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("READY");
+        println!("atlas warm status={status} health={health}");
+    }
+    Ok(())
+}
+
 fn cmd_refresh(args: &[String]) -> Result<(), String> {
     if has_flag(args, "--low-priority") {
         return Err(
@@ -760,8 +697,17 @@ fn cmd_refresh(args: &[String]) -> Result<(), String> {
     reject_unknown_flags(
         "refresh",
         args,
-        &["--out", "--max-files", "--repo"],
         &[
+            "--out",
+            "--max-files",
+            "--repo",
+            "--project-root",
+            "--wait-ms",
+        ],
+        &[
+            "--allow-home-root",
+            "--warm",
+            "--background",
             "--if-stale",
             "--force",
             "--exclude-hubs",
@@ -769,22 +715,30 @@ fn cmd_refresh(args: &[String]) -> Result<(), String> {
             "--json",
         ],
     )?;
-    let pos = positional_args(args, &["--out", "--max-files", "--repo"]);
-    let repo = flag_value(args, "--repo")
-        .or_else(|| pos.first().cloned())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    require_dir_target(&repo, "refresh")?;
-    let canonical = resolve_root_repo(&repo);
-    let out_dir = flag_value(args, "--out")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_atlas_dir(&canonical));
+    if has_flag(args, "--warm") {
+        return cmd_warm(args);
+    }
+    let pos = positional_args(
+        args,
+        &[
+            "--out",
+            "--max-files",
+            "--repo",
+            "--project-root",
+            "--wait-ms",
+        ],
+    );
+    let allow_home = has_flag(args, "--allow-home-root");
+    let repo = raw_repo_from_args(args, pos.first());
+    let canonical = resolve_dir_target(&repo, allow_home, "refresh")?;
+    let out_dir = match flag_value(args, "--out") {
+        Some(p) => validate_cli_out_path(Path::new(&p))?,
+        None => resolve_atlas_dir(&canonical),
+    };
     let opts = RefreshOptions {
         if_stale: has_flag(args, "--if-stale"),
         force: has_flag(args, "--force"),
-        max_files: flag_value(args, "--max-files")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(10_000),
+        max_files: parse_cli_usize_flag(flag_value(args, "--max-files"), "--max-files", 10_000)?,
         exclude_hubs: has_flag(args, "--exclude-hubs"),
         write_json_graph: has_flag(args, "--json-graph"),
     };
@@ -810,46 +764,53 @@ fn cmd_refresh(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_query(args: &[String]) -> Result<(), String> {
+    let vflags = [
+        "--repo",
+        "--project-root",
+        "--max-nodes",
+        "--max-chars",
+        "--target-os",
+        "--cfg-gate",
+        "--decl-kind",
+    ];
     reject_unknown_flags(
         "query",
         args,
-        &["--repo", "--max-nodes", "--max-chars"],
-        &["--no-fuzzy", "--json"],
+        &vflags,
+        &[
+            "--allow-home-root",
+            "--no-fuzzy",
+            "--include-tests",
+            "--exclude-tests",
+            "--json",
+        ],
     )?;
-    let pos = positional_args(args, &["--repo", "--max-nodes", "--max-chars"]);
+    let pos = positional_args(args, &vflags);
     let query = pos.join(" ");
     if query.trim().is_empty() {
         return Err("usage: atlas query <query>".to_string());
     }
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    let (_root, graph) = load_repo_graph(&repo)?;
-    let max_nodes = flag_value(args, "--max-nodes")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(24);
-    let max_chars = flag_value(args, "--max-chars")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(12_000);
+    let repo = raw_repo_from_args(args, None);
+    let (_root, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
+    let max_nodes = parse_cli_usize_flag(flag_value(args, "--max-nodes"), "--max-nodes", 24)?;
+    let max_chars = parse_cli_usize_flag(flag_value(args, "--max-chars"), "--max-chars", 12_000)?;
     let fuzzy = !has_flag(args, "--no-fuzzy");
-    let res = query_subgraph(&graph, &query, max_nodes, max_chars, fuzzy);
+    let filter = rust_filter_from_cli(args);
+    let res = query_subgraph_filtered(&graph, &query, max_nodes, max_chars, fuzzy, &filter);
     println!("{}", res.to_json(&graph).to_json_pretty());
     Ok(())
 }
 
 fn cmd_path(args: &[String]) -> Result<(), String> {
-    reject_unknown_flags("path", args, &["--repo", "--max-depth"], &["--json"])?;
-    let pos = positional_args(args, &["--repo", "--max-depth"]);
+    let vflags = ["--repo", "--project-root", "--max-depth"];
+    reject_unknown_flags("path", args, &vflags, &["--allow-home-root", "--json"])?;
+    let pos = positional_args(args, &vflags);
     if pos.len() < 2 {
         return Err("usage: atlas path <source> <target>".to_string());
     }
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    let (_root, graph) = load_repo_graph(&repo)?;
-    let max_depth = flag_value(args, "--max-depth")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(6);
+    let repo = raw_repo_from_args(args, None);
+    let (_root, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
+    let max_depth = parse_cli_usize_flag(flag_value(args, "--max-depth"), "--max-depth", 6)?;
     match shortest_path(&graph, &pos[0], &pos[1], max_depth) {
         Some(path) => println!("{}", path.to_json(&graph).to_json_pretty()),
         None => println!(
@@ -866,30 +827,47 @@ fn cmd_path(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_explain(args: &[String]) -> Result<(), String> {
-    reject_unknown_flags("explain", args, &["--repo"], &["--json"])?;
-    let pos = positional_args(args, &["--repo"]);
+    let vflags = [
+        "--repo",
+        "--project-root",
+        "--target-os",
+        "--cfg-gate",
+        "--decl-kind",
+    ];
+    reject_unknown_flags(
+        "explain",
+        args,
+        &vflags,
+        &[
+            "--allow-home-root",
+            "--include-tests",
+            "--exclude-tests",
+            "--json",
+        ],
+    )?;
+    let pos = positional_args(args, &vflags);
     let query = pos.join(" ");
     if query.trim().is_empty() {
         return Err("usage: atlas explain <query>".to_string());
     }
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    let (_root, graph) = load_repo_graph(&repo)?;
-    let val = explain_concept(&graph, &query, &[]);
+    let repo = raw_repo_from_args(args, None);
+    let (_root, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
+    let filter = rust_filter_from_cli(args);
+    let val = explain_concept_filtered(&graph, &query, &[], &filter);
     println!("{}", val.to_json_pretty());
     Ok(())
 }
 
 fn cmd_communities(args: &[String]) -> Result<(), String> {
-    reject_unknown_flags("communities", args, &["--repo", "--limit"], &["--json"])?;
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    let (_root, graph) = load_repo_graph(&repo)?;
-    let limit = flag_value(args, "--limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(50);
+    reject_unknown_flags(
+        "communities",
+        args,
+        &["--repo", "--project-root", "--limit"],
+        &["--allow-home-root", "--json"],
+    )?;
+    let repo = raw_repo_from_args(args, None);
+    let (_root, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
+    let limit = parse_cli_usize_flag(flag_value(args, "--limit"), "--limit", 50)?;
 
     if has_flag(args, "--json") {
         let items: Vec<JsonValue> = graph
@@ -929,14 +907,15 @@ fn cmd_communities(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_god_nodes(args: &[String]) -> Result<(), String> {
-    reject_unknown_flags("god-nodes", args, &["--repo", "--limit"], &["--json"])?;
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    let (_root, graph) = load_repo_graph(&repo)?;
-    let limit = flag_value(args, "--limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(20);
+    reject_unknown_flags(
+        "god-nodes",
+        args,
+        &["--repo", "--project-root", "--limit"],
+        &["--allow-home-root", "--json"],
+    )?;
+    let repo = raw_repo_from_args(args, None);
+    let (_root, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
+    let limit = parse_cli_usize_flag(flag_value(args, "--limit"), "--limit", 20)?;
 
     let mut nodes: Vec<usize> = graph
         .nodes
@@ -989,14 +968,15 @@ fn cmd_god_nodes(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_surprises(args: &[String]) -> Result<(), String> {
-    reject_unknown_flags("surprises", args, &["--repo", "--limit"], &["--json"])?;
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    let (_root, graph) = load_repo_graph(&repo)?;
-    let limit = flag_value(args, "--limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(20);
+    reject_unknown_flags(
+        "surprises",
+        args,
+        &["--repo", "--project-root", "--limit"],
+        &["--allow-home-root", "--json"],
+    )?;
+    let repo = raw_repo_from_args(args, None);
+    let (_root, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
+    let limit = parse_cli_usize_flag(flag_value(args, "--limit"), "--limit", 20)?;
     let list = find_surprising_connections(&graph, limit);
     if has_flag(args, "--json") {
         let arr: Vec<JsonValue> = list
@@ -1027,14 +1007,15 @@ fn cmd_surprises(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_questions(args: &[String]) -> Result<(), String> {
-    reject_unknown_flags("questions", args, &["--repo", "--limit"], &["--json"])?;
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    let (_root, graph) = load_repo_graph(&repo)?;
-    let limit = flag_value(args, "--limit")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(15);
+    reject_unknown_flags(
+        "questions",
+        args,
+        &["--repo", "--project-root", "--limit"],
+        &["--allow-home-root", "--json"],
+    )?;
+    let repo = raw_repo_from_args(args, None);
+    let (_root, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
+    let limit = parse_cli_usize_flag(flag_value(args, "--limit"), "--limit", 15)?;
     let list = generate_questions(&graph, limit);
     if has_flag(args, "--json") {
         let arr: Vec<JsonValue> = list
@@ -1063,43 +1044,79 @@ fn cmd_questions(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_cross_impact(args: &[String]) -> Result<(), String> {
-    reject_unknown_flags("cross-impact", args, &["--repo", "--max-hops"], &["--json"])?;
-    let targets = positional_args(args, &["--repo", "--max-hops"]);
+    let vflags = [
+        "--repo",
+        "--project-root",
+        "--max-hops",
+        "--target-os",
+        "--cfg-gate",
+        "--decl-kind",
+    ];
+    reject_unknown_flags(
+        "cross-impact",
+        args,
+        &vflags,
+        &[
+            "--allow-home-root",
+            "--include-tests",
+            "--exclude-tests",
+            "--json",
+        ],
+    )?;
+    let targets = positional_args(args, &vflags);
     if targets.is_empty() {
         return Err("usage: atlas cross-impact <target...>".to_string());
     }
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    let (_root, graph) = load_repo_graph(&repo)?;
-    let max_hops = flag_value(args, "--max-hops")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(3);
-    let out = try_cross_impact(&graph, &targets, max_hops)?;
+    let repo = raw_repo_from_args(args, None);
+    let (_root, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
+    let max_hops = parse_cli_usize_flag(flag_value(args, "--max-hops"), "--max-hops", 3)?;
+    let filter = rust_filter_from_cli(args);
+    let out = try_cross_impact_filtered(&graph, &targets, max_hops, &filter)?;
     println!("{}", out.to_json_pretty());
     Ok(())
 }
 
 fn cmd_diff_impact(args: &[String]) -> Result<(), String> {
+    let vflags = [
+        "--repo",
+        "--project-root",
+        "--base",
+        "--head",
+        "--prev",
+        "--target-os",
+        "--cfg-gate",
+        "--decl-kind",
+    ];
     reject_unknown_flags(
         "diff-impact",
         args,
-        &["--repo", "--base", "--head", "--prev"],
-        &["--json"],
+        &vflags,
+        &[
+            "--allow-home-root",
+            "--include-tests",
+            "--exclude-tests",
+            "--json",
+        ],
     )?;
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
+    let repo = raw_repo_from_args(args, None);
     let base_ref = flag_value(args, "--base").unwrap_or_else(|| "HEAD~1".to_string());
     let head_ref = flag_value(args, "--head").unwrap_or_else(|| "HEAD".to_string());
-    let (canonical, graph) = load_repo_graph(&repo)?;
+    let (canonical, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
     let prev = flag_value(args, "--prev").and_then(|p| {
         let pb = PathBuf::from(p);
         crate::graph::load_atlas_bin(&pb)
             .or_else(|_| crate::graph::load_graph_json(&pb))
             .ok()
     });
-    let report = diff_impact(&graph, &canonical, &base_ref, &head_ref, prev.as_ref())?;
+    let filter = rust_filter_from_cli(args);
+    let report = diff_impact_filtered(
+        &graph,
+        &canonical,
+        &base_ref,
+        &head_ref,
+        prev.as_ref(),
+        &filter,
+    )?;
     println!("{}", report.to_json().to_json_pretty());
     Ok(())
 }
@@ -1111,15 +1128,21 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
     let rest = &args[1..];
     match sub {
         "build" => {
-            reject_unknown_flags("global build", rest, &["--out"], &["--json"])?;
+            reject_unknown_flags(
+                "global build",
+                rest,
+                &["--out"],
+                &["--allow-home-root", "--json"],
+            )?;
             let repo_paths = positional_args(rest, &["--out"]);
             if repo_paths.is_empty() {
                 return Err("usage: atlas global build <repo1> [repo2 ...]".to_string());
             }
+            let allow_home = has_flag(rest, "--allow-home-root");
             let mut loaded: Vec<(String, AtlasGraph)> = Vec::new();
             for p in repo_paths {
                 let pb = PathBuf::from(&p);
-                let (canonical, graph) = load_repo_graph(&pb)?;
+                let (canonical, graph) = load_repo_graph(&pb, allow_home)?;
                 let name = canonical
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1133,7 +1156,7 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
             let (default_bin, default_json) = default_global_graph_paths();
             let (bin_path, json_path) = match flag_value(rest, "--out") {
                 Some(p) => {
-                    let b = PathBuf::from(p);
+                    let b = validate_cli_out_path(Path::new(&p))?;
                     let j = b.with_extension("json");
                     (b, j)
                 }
@@ -1165,12 +1188,15 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
                 return Err("usage: atlas global query <query>".to_string());
             }
             let repo_filter = flag_value(rest, "--repo-filter");
-            let limit = flag_value(rest, "--limit")
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(25);
-            let graph_path = flag_value(rest, "--graph")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| default_global_graph_paths().0);
+            let limit = parse_cli_usize_flag(flag_value(rest, "--limit"), "--limit", 25)?;
+            let graph_path = match flag_value(rest, "--graph") {
+                Some(p) => {
+                    let pb = PathBuf::from(p);
+                    validate_safe_file_path(&pb)?;
+                    pb
+                }
+                None => default_global_graph_paths().0,
+            };
             let gg = load_global_graph(&graph_path)?;
             let out = global_query(&gg, &q, repo_filter.as_deref(), limit);
             println!("{}", out.to_json_pretty());
@@ -1183,7 +1209,12 @@ fn cmd_global(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_prs(args: &[String]) -> Result<(), String> {
-    reject_unknown_flags("prs", args, &["--input", "--repo"], &["--json"])?;
+    reject_unknown_flags(
+        "prs",
+        args,
+        &["--input", "--repo", "--project-root"],
+        &["--allow-home-root", "--json"],
+    )?;
     let Some(input_path) = flag_value(args, "--input") else {
         return Err(
             "live GitHub PR fetching via `gh` was removed (Atlas is strictly local/offline); \
@@ -1191,9 +1222,8 @@ fn cmd_prs(args: &[String]) -> Result<(), String> {
                 .to_string(),
         );
     };
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
+    let repo = raw_repo_from_args(args, None);
+    validate_safe_file_path(Path::new(&input_path))?;
     let raw = fs::read_to_string(&input_path).map_err(|e| format!("read {}: {e}", input_path))?;
     let parsed = JsonValue::parse(&raw).map_err(|e| format!("parse {}: {e}", input_path))?;
     let items = parsed
@@ -1235,7 +1265,7 @@ fn cmd_prs(args: &[String]) -> Result<(), String> {
                 .unwrap_or_default(),
         })
         .collect();
-    let (_canonical, graph) = load_repo_graph(&repo)?;
+    let (_canonical, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
     let out = analyze_pr_conflicts(&graph, &prs);
     println!("{}", out.to_json_pretty());
     Ok(())
@@ -1245,17 +1275,16 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
     reject_unknown_flags(
         "export",
         args,
-        &["--format", "--repo", "--out"],
-        &["--json"],
+        &["--format", "--repo", "--project-root", "--out"],
+        &["--allow-home-root", "--json"],
     )?;
     let format = flag_value(args, "--format").unwrap_or_else(|| "all".to_string());
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    let (canonical, graph) = load_repo_graph(&repo)?;
-    let out_dir = flag_value(args, "--out")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_atlas_dir(&canonical).join("exports"));
+    let repo = raw_repo_from_args(args, None);
+    let (canonical, graph) = load_repo_graph(&repo, has_flag(args, "--allow-home-root"))?;
+    let out_dir = match flag_value(args, "--out") {
+        Some(p) => validate_cli_out_path(Path::new(&p))?,
+        None => resolve_atlas_dir(&canonical).join("exports"),
+    };
     let written = run_export_format(&graph, &canonical, &out_dir, &format)?;
     if has_flag(args, "--json") {
         let payload = JsonValue::object(vec![
@@ -1288,14 +1317,18 @@ fn cmd_hook(args: &[String]) -> Result<(), String> {
         return Err("usage: atlas hook install|uninstall|status".to_string());
     };
     let rest = &args[1..];
-    reject_unknown_flags("hook", rest, &["--repo"], &["--json"])?;
-    let repo = flag_value(rest, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
+    reject_unknown_flags(
+        "hook",
+        rest,
+        &["--repo", "--project-root"],
+        &["--allow-home-root", "--json"],
+    )?;
+    let repo = raw_repo_from_args(rest, None);
+    let canonical = resolve_project_root(&repo, has_flag(rest, "--allow-home-root"))?;
     let status = match sub {
-        "install" => install_hooks(&repo)?,
-        "uninstall" => uninstall_hooks(&repo)?,
-        "status" => hooks_status(&repo),
+        "install" => install_hooks(&canonical)?,
+        "uninstall" => uninstall_hooks(&canonical)?,
+        "status" => hooks_status(&canonical),
         other => {
             return Err(format!(
                 "unknown hook subcommand '{other}' (expected install|uninstall|status)"
@@ -1307,48 +1340,37 @@ fn cmd_hook(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_watch(args: &[String]) -> Result<(), String> {
+    let vflags = [
+        "--repo",
+        "--project-root",
+        "--out",
+        "--debounce-ms",
+        "--poll-ms",
+        "--max-cycles",
+    ];
     reject_unknown_flags(
         "watch",
         args,
-        &[
-            "--repo",
-            "--out",
-            "--debounce-ms",
-            "--poll-ms",
-            "--max-cycles",
-        ],
-        &["--exclude-hubs", "--force", "--json"],
+        &vflags,
+        &["--allow-home-root", "--exclude-hubs", "--force", "--json"],
     )?;
-    let pos = positional_args(
-        args,
-        &[
-            "--repo",
-            "--out",
-            "--debounce-ms",
-            "--poll-ms",
-            "--max-cycles",
-        ],
-    );
-    let repo = flag_value(args, "--repo")
-        .or_else(|| pos.first().cloned())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    require_dir_target(&repo, "watch")?;
-    let canonical = resolve_root_repo(&repo);
-    let out_dir = flag_value(args, "--out")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resolve_atlas_dir(&canonical));
+    let pos = positional_args(args, &vflags);
+    let allow_home = has_flag(args, "--allow-home-root");
+    let repo = raw_repo_from_args(args, pos.first());
+    let canonical = resolve_dir_target(&repo, allow_home, "watch")?;
+    let out_dir = match flag_value(args, "--out") {
+        Some(p) => validate_cli_out_path(Path::new(&p))?,
+        None => resolve_atlas_dir(&canonical),
+    };
     let cfg = WatchConfig {
-        debounce_ms: flag_value(args, "--debounce-ms")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(400),
-        poll_interval_ms: flag_value(args, "--poll-ms")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(250),
+        debounce_ms: parse_cli_u64_flag(flag_value(args, "--debounce-ms"), "--debounce-ms", 400)?
+            .min(MAX_WATCH_DEBOUNCE_MS),
+        poll_interval_ms: parse_cli_u64_flag(flag_value(args, "--poll-ms"), "--poll-ms", 250)?
+            .min(MAX_WATCH_POLL_MS),
         max_files: 10_000,
         exclude_hubs: has_flag(args, "--exclude-hubs"),
         force: has_flag(args, "--force"),
-        max_cycles: flag_value(args, "--max-cycles").and_then(|s| s.parse::<usize>().ok()),
+        max_cycles: parse_cli_opt_usize_flag(flag_value(args, "--max-cycles"), "--max-cycles")?,
     };
     let shutdown = Arc::new(AtomicBool::new(false));
     let report = watch_repo(&canonical, &out_dir, &cfg, shutdown)?;
@@ -1356,43 +1378,57 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_ready(args: &[String]) -> Result<(), String> {
-    reject_unknown_flags("ready", args, &["--repo"], &["--json"])?;
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
-    let json = build_ready_json(&repo);
+fn cmd_ready(args: &[String]) -> Result<i32, String> {
+    reject_unknown_flags(
+        "ready",
+        args,
+        &["--repo", "--project-root"],
+        &["--allow-home-root", "--json"],
+    )?;
+    let repo = raw_repo_from_args(args, None);
+    let allow_home = has_flag(args, "--allow-home-root");
     if has_flag(args, "--json") {
+        let json = build_ready_json_with_options(&repo, allow_home);
         println!("{}", json.to_json_string());
-    } else {
-        let ready = json
-            .get("ready")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let stale = json
-            .get("stale")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(true);
-        println!("atlas ready={} stale={}", ready, stale);
+        let is_error = json.get("health").and_then(JsonValue::as_str) == Some("ERROR");
+        return Ok(if is_error { 1 } else { 0 });
     }
-    Ok(())
+    let canonical = resolve_project_root(&repo, allow_home)?;
+    let json = build_ready_json_for_canonical(&canonical);
+    let ready = json
+        .get("ready")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let health = json
+        .get("health")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("UNINDEXED");
+    let stale = json
+        .get("stale")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    println!("atlas ready={} health={} stale={}", ready, health, stale);
+    Ok(if health == "ERROR" { 1 } else { 0 })
 }
 
 fn cmd_mcp(args: &[String]) -> Result<(), String> {
     reject_unknown_flags(
         "mcp",
         args,
-        &["--repo", "--http"],
-        &["--readonly", "--read-only"],
+        &["--repo", "--project-root", "--http"],
+        &["--allow-home-root", "--readonly", "--read-only"],
     )?;
-    let repo = flag_value(args, "--repo")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_repo);
+    let explicit_repo = flag_value(args, "--project-root").or_else(|| flag_value(args, "--repo"));
+    let allow_home = has_flag(args, "--allow-home-root");
+    let repo = match explicit_repo {
+        Some(p) => resolve_project_root(Path::new(&p), allow_home)?,
+        None => default_repo(),
+    };
     let access = if has_flag(args, "--readonly") || has_flag(args, "--read-only") {
         Access::ReadOnly
     } else {
         Access::ReadWrite
     };
     let http_addr = flag_value(args, "--http");
-    run_mcp_server(repo, access, http_addr)
+    run_mcp_server_with_options(repo, access, http_addr, allow_home)
 }

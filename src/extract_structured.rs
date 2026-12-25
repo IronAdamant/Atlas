@@ -38,6 +38,7 @@ impl Extractor for StructuredExtractor {
     }
 
     fn extract(&self, rel_path: &str, language: &str, content: &str) -> ExtractedUnit {
+        let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
         match language {
             "markdown" => extract_markdown(rel_path, content),
             "sql" => extract_sql(rel_path, content),
@@ -114,6 +115,7 @@ fn slugify(text: &str) -> String {
 /// Extracts Markdown documents: YAML frontmatter, ATX headings (`#..######`),
 /// `[[wikilinks]]`, inline code-span `` `Symbol` `` references, and `ADR`/`RFC` citations.
 pub fn extract_markdown(rel_path: &str, content: &str) -> ExtractedUnit {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let norm_path = rel_path.replace('\\', "/");
     let sha = sha256_hex(content.as_bytes());
     let doc_id = format!("doc::{norm_path}");
@@ -368,34 +370,21 @@ pub(crate) fn scan_inline_code_symbols(line: &str) -> Vec<String> {
     out
 }
 
-/// Read-time root-confined, symlink-blocking, `velum::privacy`-redacted Markdown section reader.
+/// Read-time root-confined, symlink-blocking, sensitive-path-guarded,
+/// `velum::privacy`-redacted Markdown/documentation section reader.
 ///
-/// Strictly rejects `..` path traversal, absolute paths, drive prefixes, NUL bytes, and symlinks!
+/// Strictly rejects `..` path traversal, absolute paths, drive/ADS `:`, NUL bytes,
+/// DOS device names, symlinks/junctions, sensitive/protected paths (`.env*`, `.git`,
+/// `.sigillum`, `.ssh`, `*secret*`), non-documentation extensions, and files exceeding
+/// [`crate::detect::DEFAULT_MAX_TEXT_BYTES`].
 pub fn get_section(root: &Path, rel_file: &str, heading: &str) -> Result<String, String> {
-    if rel_file.is_empty() || rel_file.contains('\0') {
-        return Err("invalid relative file path".to_string());
-    }
-    if rel_file.starts_with('/') || rel_file.starts_with('\\') {
-        return Err(format!("absolute path rejected: {rel_file}"));
-    }
-    if rel_file.contains(':') {
-        return Err(format!("drive-prefixed or ADS path rejected: {rel_file}"));
-    }
-
+    crate::path_guards::validate_section_rel_path(rel_file)?;
     let rel_path = Path::new(rel_file);
-    for comp in rel_path.components() {
-        match comp {
-            Component::Normal(_) | Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("path traversal rejected: {rel_file}"));
-            }
-        }
-    }
 
     let canon_root = fs::canonicalize(root)
         .map_err(|e| format!("failed to canonicalize root {}: {e}", root.display()))?;
 
-    // Check EVERY intermediate component and the final file for symlinks!
+    // Check EVERY intermediate component and the final file for symlinks/junctions!
     let mut cur = canon_root.clone();
     for comp in rel_path.components() {
         if let Component::Normal(seg) = comp {
@@ -403,7 +392,9 @@ pub fn get_section(root: &Path, rel_file: &str, heading: &str) -> Result<String,
             let meta = fs::symlink_metadata(&cur)
                 .map_err(|e| format!("path not accessible '{}': {e}", rel_file))?;
             if crate::detect::is_symlink_or_reparse(&meta) {
-                return Err(format!("symlink access rejected: {rel_file}"));
+                return Err(format!(
+                    "policy denied: symlink access rejected: {rel_file}"
+                ));
             }
         }
     }
@@ -411,14 +402,34 @@ pub fn get_section(root: &Path, rel_file: &str, heading: &str) -> Result<String,
     let canon_file = fs::canonicalize(&cur)
         .map_err(|e| format!("failed to canonicalize '{}': {e}", rel_file))?;
     if !canon_file.starts_with(&canon_root) {
-        return Err(format!("path escapes repository root: {rel_file}"));
+        return Err(format!(
+            "policy denied: path escapes repository root: {rel_file}"
+        ));
+    }
+    if let Ok(canon_rel) = canon_file.strip_prefix(&canon_root) {
+        let canon_rel_str = canon_rel.to_string_lossy().replace('\\', "/");
+        if crate::detect::is_sensitive_path(&canon_rel_str) {
+            return Err(format!(
+                "policy denied: sensitive or protected path rejected: {rel_file}"
+            ));
+        }
     }
     if !canon_file.is_file() {
         return Err(format!("target is not a regular file: {rel_file}"));
     }
 
-    let raw = fs::read_to_string(&canon_file)
-        .map_err(|e| format!("failed to read '{}': {e}", rel_file))?;
+    let bytes =
+        crate::path_guards::read_bounded_bytes(&canon_file, crate::detect::DEFAULT_MAX_TEXT_BYTES)
+            .map_err(|e| {
+                if e.contains("exceeds maximum") || e.contains("exceeded maximum") {
+                    format!("policy denied: {e}")
+                } else {
+                    format!("failed to read '{rel_file}': {e}")
+                }
+            })?;
+    let raw_owned = String::from_utf8(bytes)
+        .map_err(|e| format!("failed to decode UTF-8 in '{rel_file}': {e}"))?;
+    let raw = raw_owned.strip_prefix('\u{FEFF}').unwrap_or(&raw_owned);
 
     let target_norm = heading
         .trim()
@@ -490,6 +501,7 @@ pub fn get_section(root: &Path, rel_file: &str, heading: &str) -> Result<String,
 /// Extracts SQL tables, views, functions, procedures, triggers, indexes,
 /// `REFERENCES` foreign keys, `WITH` CTEs, and `SELECT`/`INSERT`/`UPDATE`/`DELETE` edges.
 pub fn extract_sql(rel_path: &str, content: &str) -> ExtractedUnit {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let norm_path = rel_path.replace('\\', "/");
     let sha = sha256_hex(content.as_bytes());
     let file_id = format!("file::{norm_path}");

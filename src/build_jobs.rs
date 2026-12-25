@@ -2,226 +2,31 @@
 //! for `atlas_build`, first-read background builds, and `atlas ready --json`.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
+pub use crate::build_lock::is_build_lock_active;
+use crate::build_lock::BuildLockGuard;
 use crate::build_state::write_state_atomic;
 pub use crate::build_state::{
     estimate_build, format_duration_human, last_build_duration_ms, read_build_state,
     record_completed_build, BuildEstimate, BuildJobReport, PersistedBuildState,
 };
 use crate::detect::plain_path_string;
-use crate::hooks::{build_and_save_repo, BuildOptions, BuildSummary};
+use crate::hooks::{
+    build_and_save_repo_holding_lock, project_store_key, BuildOptions, BuildSummary,
+};
 use crate::types::now_ms;
 use crate::velum::json::JsonValue;
-use crate::velum::os_tools::run_with_deadline;
 
-/// Maximum age before a `build.lock` file is considered stale and reclaimed.
-const BUILD_LOCK_STALE_SECS: u64 = 600;
 /// Threshold below which an inline behind-HEAD refresh runs synchronously before answering.
 pub const CHEAP_REBUILD_THRESHOLD_MS: u64 = 5_000;
 /// Maximum `wait_seconds` accepted by `atlas_build`.
 pub const MAX_BUILD_WAIT_SECS: u64 = 600;
 /// Default `wait_seconds` for `atlas_build`.
 pub const DEFAULT_BUILD_WAIT_SECS: u64 = 20;
-
-/// Grace period (seconds) on Unix before an empty 0-byte lockfile is treated as stale.
-#[cfg(not(windows))]
-const EMPTY_LOCK_GRACE_SECS: u64 = 2;
-
-const BUILD_LOCK_FILE: &str = "build.lock";
-
-fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
-    let raw = fs::read_to_string(lock_path).ok()?;
-    for line in raw.lines() {
-        if let Some(rest) = line.trim().strip_prefix("pid=") {
-            if let Ok(pid) = rest.trim().parse::<u32>() {
-                return Some(pid);
-            }
-        }
-    }
-    None
-}
-
-/// Checks whether OS process `pid` is currently alive (`Some(true)` = alive, `Some(false)` = dead,
-/// `None` = could not determine).
-pub(crate) fn is_pid_alive(pid: u32) -> Option<bool> {
-    if pid == 0 {
-        return Some(false);
-    }
-    if pid == std::process::id() {
-        return Some(true);
-    }
-    #[cfg(unix)]
-    {
-        let proc_root = Path::new("/proc");
-        if proc_root.is_dir() {
-            return Some(proc_root.join(pid.to_string()).exists());
-        }
-        let pid_str = pid.to_string();
-        let out = run_with_deadline(
-            "kill",
-            &["-0", &pid_str],
-            None,
-            Duration::from_secs(2),
-            512,
-            &[],
-        )
-        .ok()?;
-        if out.timed_out {
-            return None;
-        }
-        if out.exit_code == 0 {
-            return Some(true);
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-        if stderr.contains("operation not permitted") || stderr.contains("eperm") {
-            return Some(true);
-        }
-        Some(false)
-    }
-    #[cfg(windows)]
-    {
-        let script = format!(
-            "try {{ [void][System.Diagnostics.Process]::GetProcessById({pid}); exit 0 }} catch {{ exit 1 }}"
-        );
-        let out = run_with_deadline(
-            "powershell.exe",
-            &["-NoProfile", "-NonInteractive", "-Command", &script],
-            None,
-            Duration::from_secs(4),
-            512,
-            &[],
-        )
-        .ok()?;
-        if out.timed_out {
-            return None;
-        }
-        Some(out.exit_code == 0)
-    }
-}
-
-/// Returns `true` if `lock` exists, is younger than `stale_secs`, and is actively held
-/// by a live owner process. Empty (0 B), corrupt (no `pid=`), `pid=0`, or dead-PID lockfiles
-/// are treated as inactive so they can be reclaimed immediately.
-pub(crate) fn is_lock_file_active(lock: &Path, stale_secs: u64) -> bool {
-    let Ok(meta) = fs::metadata(lock) else {
-        return false;
-    };
-    let age_secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .map(|age| age.as_secs())
-        .unwrap_or(0);
-    if age_secs > stale_secs {
-        return false;
-    }
-
-    #[cfg(windows)]
-    {
-        // Fast zero-subprocess check: if a live process holds `lock` with `FILE_SHARE_READ`,
-        // opening for write fails immediately with `ERROR_SHARING_VIOLATION` (os error 32).
-        if let Err(err) = OpenOptions::new().write(true).open(lock) {
-            if err.raw_os_error() == Some(32) {
-                return true;
-            }
-        }
-    }
-
-    match parse_lock_pid(lock) {
-        Some(pid) => is_pid_alive(pid).unwrap_or(false),
-        None => {
-            #[cfg(windows)]
-            {
-                // Write-open succeeded above (no live lock handle) and no valid `pid=` is present.
-                false
-            }
-            #[cfg(not(windows))]
-            {
-                // Brief creation grace only for a brand-new 0-byte file mid-write on Unix.
-                meta.len() == 0 && age_secs < EMPTY_LOCK_GRACE_SECS
-            }
-        }
-    }
-}
-
-/// Returns `true` if `build.lock` exists, is younger than `BUILD_LOCK_STALE_SECS`,
-/// and its recorded owner PID is still alive (or actively holds the lock handle on Windows).
-pub fn is_build_lock_active(store: &Path) -> bool {
-    is_lock_file_active(&store.join(BUILD_LOCK_FILE), BUILD_LOCK_STALE_SECS)
-}
-
-struct BuildLockGuard {
-    #[cfg(windows)]
-    _file: Option<fs::File>,
-    path: PathBuf,
-}
-
-impl BuildLockGuard {
-    fn open_exclusive_new(lock_path: &Path) -> std::io::Result<fs::File> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Allow readers (to inspect `pid=`), deny concurrent writers/deletes while alive.
-            opts.share_mode(0x1);
-        }
-        opts.open(lock_path)
-    }
-
-    fn try_acquire(store: &Path) -> Result<Option<Self>, String> {
-        fs::create_dir_all(store)
-            .map_err(|e| format!("create store dir {}: {e}", store.display()))?;
-        let lock_path = store.join(BUILD_LOCK_FILE);
-        match Self::open_exclusive_new(&lock_path) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "pid={}\nts_ms={}", std::process::id(), now_ms());
-                let _ = f.flush();
-                Ok(Some(Self {
-                    #[cfg(windows)]
-                    _file: Some(f),
-                    path: lock_path,
-                }))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if !is_build_lock_active(store) {
-                    let _ = fs::remove_file(&lock_path);
-                    match Self::open_exclusive_new(&lock_path) {
-                        Ok(mut f) => {
-                            let _ = writeln!(f, "pid={}\nts_ms={}", std::process::id(), now_ms());
-                            let _ = f.flush();
-                            Ok(Some(Self {
-                                #[cfg(windows)]
-                                _file: Some(f),
-                                path: lock_path,
-                            }))
-                        }
-                        Err(_) => Ok(None),
-                    }
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(e) => Err(format!("acquire build lock {}: {e}", lock_path.display())),
-        }
-    }
-}
-
-impl Drop for BuildLockGuard {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        {
-            self._file = None;
-        }
-        let _ = fs::remove_file(&self.path);
-    }
-}
 
 struct InProcessJob {
     started_ms: i64,
@@ -237,6 +42,16 @@ pub enum StartOutcome {
         elapsed_seconds: u64,
         estimate: BuildEstimate,
     },
+}
+
+/// Outcome of a bounded `wait_ms` read-path wait on a cold-start or in-flight build.
+pub enum ReadBuildWaitOutcome {
+    /// The build finished within `wait_ms` and the graph artifact is ready to load.
+    Completed,
+    /// The build is still running after `wait_ms` (structured non-error indexing state).
+    StillIndexing { job_id: String, progress: String },
+    /// The build failed with an error message.
+    Failed(String),
 }
 
 /// Coordinates single-flight background and synchronous builds per store directory.
@@ -273,6 +88,7 @@ impl BuildCoordinator {
             }
         }
 
+        crate::hooks::ensure_atlas_git_exclude(root, store);
         let Some(lock_guard) = BuildLockGuard::try_acquire(store)? else {
             let (elapsed, est) = match read_build_state(store) {
                 Some(st) => (st.elapsed_seconds(), st.estimate),
@@ -310,12 +126,13 @@ impl BuildCoordinator {
         let store_owned = store.to_path_buf();
         let job_bg = Arc::clone(&job);
         thread::spawn(move || {
-            let _guard = lock_guard;
+            let guard = lock_guard;
             let opts = BuildOptions {
                 force,
                 ..BuildOptions::default()
             };
-            let outcome = build_and_save_repo(&root_owned, &store_owned, &opts);
+            let outcome =
+                build_and_save_repo_holding_lock(&root_owned, &store_owned, &opts, &guard);
             let finished_ms = now_ms();
             let final_res = match outcome {
                 Ok(summary) => {
@@ -378,7 +195,7 @@ impl BuildCoordinator {
         }
 
         let wait = Duration::from_secs(wait_seconds.min(MAX_BUILD_WAIT_SECS));
-        let deadline = Instant::now() + wait;
+        let deadline = Instant::now().checked_add(wait);
 
         let in_proc_job = self
             .active
@@ -389,13 +206,17 @@ impl BuildCoordinator {
         if let Some(job) = in_proc_job {
             let mut done = job.done.lock().unwrap_or_else(|e| e.into_inner());
             while done.is_none() {
-                let now = Instant::now();
-                if now >= deadline {
+                let Some(remaining) =
+                    deadline.and_then(|d| d.checked_duration_since(Instant::now()))
+                else {
+                    break;
+                };
+                if remaining.is_zero() {
                     break;
                 }
                 let (next, _) = job
                     .cvar
-                    .wait_timeout(done, deadline - now)
+                    .wait_timeout(done, remaining)
                     .unwrap_or_else(|e| e.into_inner());
                 done = next;
             }
@@ -449,7 +270,7 @@ impl BuildCoordinator {
                         );
                     }
                     _ => {
-                        if Instant::now() >= deadline {
+                        if deadline.is_none_or(|d| Instant::now() >= d) {
                             return (
                                 running_answer(
                                     &project_str,
@@ -462,7 +283,7 @@ impl BuildCoordinator {
                         }
                     }
                 }
-            } else if Instant::now() >= deadline {
+            } else if deadline.is_none_or(|d| Instant::now() >= d) {
                 return (
                     running_answer(&project_str, &store_str, &estimate, 0),
                     false,
@@ -479,13 +300,122 @@ impl BuildCoordinator {
         root: &Path,
         store: &Path,
     ) -> Result<Option<BuildSummary>, String> {
-        let Some(_lock) = BuildLockGuard::try_acquire(store)? else {
+        let Some(lock) = BuildLockGuard::try_acquire(store)? else {
             return Ok(None);
         };
         let opts = BuildOptions::default();
-        let summary = build_and_save_repo(root, store, &opts)?;
+        let summary = build_and_save_repo_holding_lock(root, store, &opts, &lock)?;
         record_completed_build(store, &summary);
         Ok(Some(summary))
+    }
+
+    /// Starts (or joins) a background build for `(root, store)` and waits up to `wait_ms`
+    /// milliseconds so fast incremental/small builds complete synchronously in one turn,
+    /// while longer builds return a non-error `StillIndexing` progress payload.
+    pub fn wait_for_read_ms(
+        &self,
+        root: &Path,
+        store: &Path,
+        estimate: BuildEstimate,
+        wait_ms: u64,
+        force: bool,
+    ) -> ReadBuildWaitOutcome {
+        if let Err(err) = self.start_background(root, store, estimate.clone(), force) {
+            return ReadBuildWaitOutcome::Failed(err);
+        }
+
+        let clamped_ms = wait_ms.min(MAX_BUILD_WAIT_SECS.saturating_mul(1000));
+        let deadline = Instant::now().checked_add(Duration::from_millis(clamped_ms));
+        let in_proc_job = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|map| map.get(store).cloned());
+
+        if let Some(job) = in_proc_job {
+            let job_id = format!("atlas-{}-{}", project_store_key(root), job.started_ms);
+            let mut done = job.done.lock().unwrap_or_else(|e| e.into_inner());
+            while done.is_none() {
+                let Some(remaining) =
+                    deadline.and_then(|d| d.checked_duration_since(Instant::now()))
+                else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, _) = job
+                    .cvar
+                    .wait_timeout(done, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                done = next;
+            }
+            if let Some(res) = done.as_ref() {
+                let out = match res {
+                    Ok(_) => ReadBuildWaitOutcome::Completed,
+                    Err(err) => ReadBuildWaitOutcome::Failed(err.clone()),
+                };
+                drop(done);
+                if let Ok(mut map) = self.active.lock() {
+                    if map
+                        .get(store)
+                        .map(|cur| Arc::ptr_eq(cur, &job))
+                        .unwrap_or(false)
+                    {
+                        map.remove(store);
+                    }
+                }
+                return out;
+            }
+            let elapsed_ms = now_ms().saturating_sub(job.started_ms).max(0);
+            let progress = format!(
+                "indexing {} files (~{} estimated, {}ms elapsed)",
+                job.estimate.files,
+                format_duration_human(job.estimate.seconds),
+                elapsed_ms
+            );
+            return ReadBuildWaitOutcome::StillIndexing { job_id, progress };
+        }
+
+        // Cross-process join: poll `build-state.json` until done/failed or `wait_ms` expires.
+        loop {
+            if let Some(st) = read_build_state(store) {
+                let job_id = format!("atlas-{}-{}", project_store_key(root), st.started_ms);
+                match st.state.as_str() {
+                    "done" => return ReadBuildWaitOutcome::Completed,
+                    "failed" => {
+                        return ReadBuildWaitOutcome::Failed(
+                            st.error
+                                .unwrap_or_else(|| "background build failed".to_string()),
+                        );
+                    }
+                    _ => {
+                        if deadline.is_none_or(|d| Instant::now() >= d) {
+                            let progress = format!(
+                                "indexing {} files (~{} estimated, {}s elapsed)",
+                                st.estimate.files,
+                                format_duration_human(st.estimate.seconds),
+                                st.elapsed_seconds()
+                            );
+                            return ReadBuildWaitOutcome::StillIndexing { job_id, progress };
+                        }
+                    }
+                }
+            } else if !is_build_lock_active(store) {
+                return ReadBuildWaitOutcome::Completed;
+            } else if deadline.is_none_or(|d| Instant::now() >= d) {
+                let job_id = format!("atlas-{}-{}", project_store_key(root), now_ms());
+                return ReadBuildWaitOutcome::StillIndexing {
+                    job_id,
+                    progress: format!(
+                        "indexing {} files (~{} estimated)",
+                        estimate.files,
+                        format_duration_human(estimate.seconds)
+                    ),
+                };
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 

@@ -173,6 +173,7 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
 /// Extracts COBOL programs, copybooks, paragraphs, CALL/PERFORM/COPY edges,
 /// DB2 `EXEC SQL` table read/write edges, CICS `EXEC CICS` edges, and inline rationale.
 pub fn extract_cobol(rel_path: &str, content: &str) -> ExtractedUnit {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let norm_path = rel_path.replace('\\', "/");
     let sha = sha256_hex(content.as_bytes());
     let file_id = format!("file::{norm_path}");
