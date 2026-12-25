@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (2026-12-26)
+
+### Added & Hardened (vNext Evolution, Velum v0.3.6 & Adversarial QA)
+- **Full 38-File Embedded `Velum v0.3.6` Core (`src/velum/`, `stamp=b69971e0...`):** Synced all 38 verbatim core modules (`git_config.rs`, `os_tools_resolve.rs`, `git_union.rs`, `mcp.rs`, `mcp_dispatch.rs`, `fence.rs`, `root.rs`, `compact.rs`, `health.rs`), verified via `velum embed-check src/velum` and `tests/velum_copy.rs`.
+- **Rust `#[cfg]`/`impl` Precision & Warm Cache (`src/rust_precision.rs`, `src/warm.rs`):** Added top-level CSV `#[cfg(...)]` gate splitting, `target_os` filtering, incremental warm caching, per-call `project_root`, compact-by-default MCP shaping, and 5-state `health` in `atlas ready --json`.
+- **Trusted OS `git_exec` & MCP Safety (`src/git_exec.rs`, `src/mcp_safety.rs`):** Enforced fixed OS `git` binary resolution, case-insensitive `GIT_*` env scrubbing, pure-Rust local-first Windows `core.autocrlf` (`windows_system_autocrlf_arg`), and `>4 MiB` MCP `-32600` primitive `"id"` preservation (`187` tests).
+
 ## 0.2.0 (2026-12-18)
 
 ### Security
