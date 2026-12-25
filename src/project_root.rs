@@ -94,12 +94,7 @@ pub fn validate_safe_file_path(path: &Path) -> Result<(), String> {
             ));
         }
     }
-    let looks_windows = cfg!(windows)
-        || raw.contains('\\')
-        || (trimmed.len() >= 2
-            && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            && trimmed.as_bytes()[1] == b':');
-    if looks_windows && has_ntfs_ads(path) {
+    if has_ntfs_ads(path) {
         return Err(format!(
             "unsafe path rejected: NTFS alternate data stream not allowed: '{raw}'"
         ));
