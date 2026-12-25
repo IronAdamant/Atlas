@@ -13,7 +13,9 @@
 use std::env;
 use std::fs;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::detect::{is_symlink_or_reparse, plain_path_string};
