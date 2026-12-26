@@ -138,10 +138,9 @@ pub fn build_ready_json_for_canonical(canonical: &Path) -> JsonValue {
 
     let root_display = plain_path_string(canonical);
     let atlas_dir_display = plain_path_string(&atlas_dir);
-    let quoted_root = if root_display
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '$' | '`' | ';' | '&' | '|'))
-    {
+    let quoted_root = if root_display.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '$' | '`' | ';' | '&' | '|')
+    }) {
         format!("'{}'", root_display.replace('\'', "'\\''"))
     } else {
         root_display.clone()
