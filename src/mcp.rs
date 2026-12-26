@@ -300,6 +300,16 @@ impl AtlasMcpHandler {
             }
         }
 
+        if let Some(child_count) = crate::warm::multi_project_container_count(root) {
+            return Err(ToolResult::err(
+                ErrorClass::InvalidParams,
+                format!(
+                    "project_root '{}' looks like a multi-project container ({child_count} child projects); pass a single child repository as project_root instead",
+                    plain_root
+                ),
+            ));
+        }
+
         let est = match estimate_build(root, 10_000) {
             Ok(e) => e,
             Err(e) => return Err(ToolResult::err(ErrorClass::InvalidParams, e)),
@@ -1044,6 +1054,15 @@ cross-repo, and diff-audit tools (strictly disjoint from single-repo stele/wikif
                     .get("force")
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false);
+                if let Some(child_count) = crate::warm::multi_project_container_count(&root) {
+                    return ToolResult::err(
+                        ErrorClass::InvalidParams,
+                        format!(
+                            "project_root '{}' looks like a multi-project container ({child_count} child projects); pass a single child repository as project_root instead",
+                            plain_path_string(&root)
+                        ),
+                    );
+                }
                 let est = match estimate_build(&root, 10_000) {
                     Ok(e) => e,
                     Err(e) => return ToolResult::err(ErrorClass::InvalidParams, e),

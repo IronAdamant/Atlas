@@ -178,6 +178,50 @@ pub fn error_warm_json(canonical_root: &Path, store: &Path, reason: &str) -> Jso
     ])
 }
 
+pub(crate) fn multi_project_container_count(dir: &Path) -> Option<usize> {
+    if dir.ancestors().any(|a| a.join(".git").exists()) {
+        return None;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut git_children = 0usize;
+    let mut project_children = 0usize;
+    for ent in rd.flatten().take(256) {
+        let name = ent.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let child = ent.path();
+        if child.join(".git").exists() {
+            git_children += 1;
+            project_children += 1;
+        } else if [
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "go.mod",
+            "pom.xml",
+        ]
+        .iter()
+        .any(|m| child.join(m).is_file())
+        {
+            project_children += 1;
+        }
+    }
+    if git_children >= 2 || project_children >= 3 {
+        Some(project_children)
+    } else {
+        None
+    }
+}
+
 /// Executes `atlas warm` / `atlas --warm` from the CLI.
 ///
 /// Fails closed on corrupt existing `atlas.bin` unless `opts.force == true`.
@@ -188,6 +232,11 @@ pub fn run_warm_cli(
     store: &Path,
     opts: &WarmOptions,
 ) -> Result<JsonValue, String> {
+    if let Some(child_count) = multi_project_container_count(canonical_root) {
+        return Err(format!(
+            "project_root looks like a multi-project container ({child_count} child projects); pass --project-root <child-repo> instead"
+        ));
+    }
     let start = Instant::now();
     let staleness = check_warm_staleness(canonical_root, store, opts.max_files);
     if let Some(ref corrupt_err) = staleness.corrupt_error {

@@ -142,6 +142,7 @@ pub fn resolve_project_root(candidate: &Path, allow_home_root: bool) -> Result<P
             validate_root_path(&canonical, allow_home_root).map_err(|e| e.to_string())?;
             Ok(canonical)
         }
+        Err(RootError::InvalidPath(_)) if !sanitized.exists() => Ok(sanitized),
         Err(err) => Err(err.to_string()),
     }
 }

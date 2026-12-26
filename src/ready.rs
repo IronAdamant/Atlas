@@ -138,8 +138,26 @@ pub fn build_ready_json_for_canonical(canonical: &Path) -> JsonValue {
 
     let root_display = plain_path_string(canonical);
     let atlas_dir_display = plain_path_string(&atlas_dir);
+    let quoted_root = if root_display
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '$' | '`' | ';' | '&' | '|'))
+    {
+        format!("'{}'", root_display.replace('\'', "'\\''"))
+    } else {
+        root_display.clone()
+    };
 
-    let (health, c1_state, c1_fix, fix_shell) = if is_building {
+    let container_children = crate::warm::multi_project_container_count(canonical);
+    let (health, c1_state, c1_fix, fix_shell) = if let Some(n) = container_children {
+        (
+            HealthState::Error,
+            "error",
+            Some(format!(
+                "project_root looks like a multi-project container ({n} child projects); target a single child repository instead"
+            )),
+            None,
+        )
+    } else if is_building {
         (
             HealthState::Indexing,
             "building",
@@ -151,21 +169,21 @@ pub fn build_ready_json_for_canonical(canonical: &Path) -> JsonValue {
             HealthState::Error,
             "failed",
             Some("call atlas_build to try again".to_string()),
-            Some(format!("atlas build {root_display}")),
+            Some(format!("atlas build {quoted_root}")),
         )
     } else if !staleness.graph_exists {
         (
             HealthState::Unindexed,
             "missing",
             Some("call atlas_build (any atlas read tool also starts the build)".to_string()),
-            Some(format!("atlas build {root_display}")),
+            Some(format!("atlas build {quoted_root}")),
         )
     } else if loaded_graph.is_none() {
         (
             HealthState::Error,
             "error",
             Some("graph artifact could not be decoded; rebuild with atlas_build".to_string()),
-            Some(format!("atlas build --force {root_display}")),
+            Some(format!("atlas build --force {quoted_root}")),
         )
     } else {
         let g = loaded_graph.unwrap();
@@ -179,7 +197,7 @@ pub fn build_ready_json_for_canonical(canonical: &Path) -> JsonValue {
                 h,
                 "stale",
                 Some("call atlas_build or run atlas refresh --if-stale".to_string()),
-                Some(format!("atlas refresh --if-stale {root_display}")),
+                Some(format!("atlas refresh --if-stale {quoted_root}")),
             )
         } else if h == HealthState::ReadyEmpty {
             (h, "ready_empty", None, None)

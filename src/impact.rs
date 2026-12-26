@@ -82,7 +82,8 @@ fn resolve_single_target(graph: &AtlasGraph, raw: &str) -> Vec<u32> {
     for node in &graph.nodes {
         if node.canonical_id.to_ascii_lowercase() == tl
             || node.label.to_ascii_lowercase() == tl
-            || (!node.source_file.is_empty() && normalize_rel_path(&node.source_file) == tnorm)
+            || (!node.source_file.is_empty()
+                && normalize_rel_path(&node.source_file).eq_ignore_ascii_case(&tnorm))
         {
             out.insert(node.id);
         }
